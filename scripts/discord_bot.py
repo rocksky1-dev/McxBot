@@ -789,14 +789,14 @@ def _ai_actions_lines(actions):
 
 def _ai_result_embed(reply: str, actions: list, agent_mode: bool) -> discord.Embed:
     embed = discord.Embed(
-        title="🤖 MCX AI",
+        title="🤖 McxBot AI",
         description=(reply or "Done.")[:4000],
         color=0x2F7CF6,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     if actions:
         embed.add_field(name="🛠 Tools Executed", value=_ai_actions_lines(actions) or "—", inline=False)
-    embed.set_footer(text=f"McxBot • Made by RockSky1 • {ai_model_name()} • {'Agent mode' if agent_mode else 'Chat'}")
+    embed.set_footer(text="McxBot AI • Powered By RockSky1")
     return embed
 
 
@@ -804,11 +804,13 @@ def _ai_error_embed(error: str) -> discord.Embed:
     msg = str(error or "Unknown error")
     if "NVIDIA_API_KEY" in msg or "not configured" in msg:
         msg = "AI abhi configure nahi hai. Render environment me `NVIDIA_API_KEY` add karo, phir bot restart karo."
-    return discord.Embed(
-        title="⚠️ MCX AI",
+    emb = discord.Embed(
+        title="⚠️ McxBot AI",
         description=msg[:1000],
         color=0xEF4444,
     )
+    emb.set_footer(text="McxBot AI • Powered By RockSky1")
+    return emb
 
 
 async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key=None, attachments=None):
@@ -929,7 +931,7 @@ def _mcx_identity_embed(guild) -> discord.Embed:
     )
     if guild and guild.icon:
         embed.set_thumbnail(url=guild.icon.url)
-    embed.set_footer(text="McxBot • Made by RockSky1")
+    embed.set_footer(text="McxBot AI • Powered By RockSky1")
     return embed
 
 
@@ -1173,7 +1175,7 @@ async def _apply_ai_scan_verdict(client, guild, channel, messages, item):
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     embed.set_thumbnail(url=msg.author.display_avatar.url)
-    embed.set_footer(text="McxBot • Made by RockSky1 • AI Vision Scanner (60s)")
+    embed.set_footer(text="McxBot AI • Powered By RockSky1")
     if modlog:
         try:
             await modlog.send(
@@ -1309,7 +1311,7 @@ def create_bot(privileged: bool):
         emojis = {e.name: f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in (g.emojis if g else [])}
         check = emojis.get("a_verified", "✅")
         bolt = emojis.get("a_bolt", "⚡")
-        ai_txt = f"ON (`{ai_model_name()}`)" if ai_configured() else "OFF (NVIDIA_API_KEY missing)"
+        ai_txt = "ON" if ai_configured() else "OFF"
         embed = discord.Embed(
             title="🏓 PONG!",
             description=(
@@ -1323,7 +1325,7 @@ def create_bot(privileged: bool):
             color=0x2F7CF6,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
         )
-        embed.set_footer(text="MCXSUPERX • MCX BOT")
+        embed.set_footer(text="McxBot AI • Powered By RockSky1")
         await interaction.response.send_message(embed=embed)
 
     @client.event
