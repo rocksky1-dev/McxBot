@@ -47,6 +47,7 @@ from mcx_ai import (  # noqa: E402
     ai_model_name,
     analyze_messages_for_moderation,
     compact as ai_compact,
+    extract_id,
     is_top_owner,
     run_agent,
     run_chat,
