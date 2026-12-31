@@ -1594,6 +1594,327 @@ async def _ai_chat_scanner(client):
         await asyncio.sleep(60)
 
 
+# ---------------------------------------------------------------------------
+# Invite tracker
+# ---------------------------------------------------------------------------
+def _inv_root() -> dict:
+    d = STATE.setdefault("invite_tracker", {})
+    d.setdefault("users", {})
+    d.setdefault("member_inviter", {})
+    d.setdefault("invite_cache", {})
+    return d
+
+
+def _inv_emoji(guild, name: str, fallback: str = "📨") -> str:
+    if guild is not None:
+        for e in getattr(guild, "emojis", []):
+            if e.name == name:
+                return f"<{'a' if e.animated else ''}:{e.name}:{e.id}>"
+    return fallback
+
+
+def _inv_partial(guild, name: str):
+    if guild is None:
+        return None
+    for e in getattr(guild, "emojis", []):
+        if e.name == name:
+            try:
+                return discord.PartialEmoji(name=e.name, id=e.id, animated=e.animated)
+            except Exception:
+                return None
+    return None
+
+
+def _inv_user_stats(uid) -> dict:
+    d = _inv_root()["users"].get(str(uid)) or {}
+    return {
+        "total": int(d.get("total", 0)),
+        "real": int(d.get("real", 0)),
+        "fake": int(d.get("fake", 0)),
+        "left": int(d.get("left", 0)),
+    }
+
+
+async def _invite_snapshot(guild):
+    try:
+        invites = await guild.invites()
+    except Exception as e:
+        print(f"[!] Invite snapshot failed: {e}", flush=True)
+        return
+    root = _inv_root()
+    cache = root["invite_cache"]
+    current = set()
+    for inv in invites:
+        current.add(inv.code)
+        cache[inv.code] = {
+            "uses": inv.uses,
+            "inviter": str(inv.inviter.id) if inv.inviter else "",
+        }
+    for code in list(cache):
+        if code not in current:
+            cache.pop(code, None)
+    # Reconcile members who left while bot was offline
+    try:
+        if not LIMITED:
+            present = {str(m.id) for m in guild.members}
+            for mid, uid in list(root["member_inviter"].items()):
+                if mid not in present:
+                    root["member_inviter"].pop(mid, None)
+                    st = root["users"].setdefault(uid, {"total": 0, "real": 0, "left": 0, "fake": 0})
+                    st["real"] = max(0, int(st.get("real", 0)) - 1)
+                    st["left"] = int(st.get("left", 0)) + 1
+    except Exception:
+        pass
+    save_state(STATE)
+
+
+async def _track_invite_join(member):
+    guild = member.guild
+    try:
+        invites = await guild.invites()
+    except Exception as e:
+        print(f"[!] Invite join tracking failed (guild.invites): {e}", flush=True)
+        return
+    root = _inv_root()
+    cache = root["invite_cache"]
+    used = None
+    best_delta = 0
+    current_codes = set()
+    for inv in invites:
+        current_codes.add(inv.code)
+        old = cache.get(inv.code) or {}
+        old_uses = int(old.get("uses", inv.uses))
+        delta = inv.uses - old_uses
+        if delta > best_delta:
+            best_delta = delta
+            used = (inv, delta)
+        cache[inv.code] = {
+            "uses": inv.uses,
+            "inviter": str(inv.inviter.id) if inv.inviter else old.get("inviter", ""),
+        }
+    for code in list(cache):
+        if code not in current_codes:
+            cache.pop(code, None)
+    if used:
+        inv, delta = used
+        inviter = inv.inviter
+        if inviter and not inviter.bot and inviter.id != member.id:
+            uid = str(inviter.id)
+            st = root["users"].setdefault(uid, {"total": 0, "real": 0, "left": 0, "fake": 0})
+            st["total"] = int(st.get("total", 0)) + 1
+            st["real"] = int(st.get("real", 0)) + 1
+            if delta > 1:
+                st["fake"] = int(st.get("fake", 0)) + (delta - 1)
+            root["member_inviter"][str(member.id)] = uid
+            print(f"[+] Invite tracked: {member} joined via {inviter} ({inv.code}, delta={delta})", flush=True)
+    save_state(STATE)
+
+
+def _track_invite_leave(member):
+    root = _inv_root()
+    uid = root["member_inviter"].pop(str(member.id), None)
+    if not uid:
+        return
+    st = root["users"].setdefault(uid, {"total": 0, "real": 0, "left": 0, "fake": 0})
+    st["real"] = max(0, int(st.get("real", 0)) - 1)
+    st["left"] = int(st.get("left", 0)) + 1
+    save_state(STATE)
+    print(f"[+] Invite leave tracked: {member} (inviter {uid})", flush=True)
+
+
+async def _invite_user_embed(guild, user: discord.Member, live_invites=None) -> discord.Embed:
+    uid = str(user.id)
+    st = _inv_user_stats(uid)
+    root = _inv_root()
+    inv_total = _inv_emoji(guild, "inv_total", "📨")
+    inv_real = _inv_emoji(guild, "inv_real", "✅")
+    inv_fake = _inv_emoji(guild, "inv_fake", "⚠️")
+    inv_left = _inv_emoji(guild, "inv_left", "🚪")
+    inv_active = _inv_emoji(guild, "inv_active", "🔥")
+    inv_top = _inv_emoji(guild, "inv_top", "🏆")
+
+    active_members = []
+    for mid, iid in root["member_inviter"].items():
+        if iid != uid:
+            continue
+        m = guild.get_member(int(mid))
+        if m is not None:
+            active_members.append(m)
+    active_members.sort(key=lambda m: (getattr(m, "joined_at", None) is None, getattr(m, "joined_at", None)))
+    member_lines = [f"• {m.mention} (`{m.name}`)" for m in active_members[:12]]
+    if len(active_members) > 12:
+        member_lines.append(f"• … +{len(active_members) - 12} more")
+
+    invites = live_invites
+    if invites is None:
+        try:
+            invites = await guild.invites()
+        except Exception:
+            invites = []
+    active_codes = []
+    for inv in (invites or []):
+        try:
+            if inv.inviter and inv.inviter.id == user.id:
+                active_codes.append(f"`discord.gg/{inv.code}` — `{inv.uses}` use(s)")
+        except Exception:
+            continue
+
+    active_value = ""
+    if active_codes:
+        active_value += "**Active Invite Links:**\n" + "\n".join(active_codes[:8]) + "\n\n"
+    if member_lines:
+        active_value += "**Currently Joined Members:**\n" + "\n".join(member_lines)
+    if not active_value:
+        active_value = "Abhi koi active invite nahi hai."
+
+    embed = discord.Embed(
+        description=f"{inv_active} **Active Invites — {user.mention}**\n{active_value}"[:4000],
+        color=0x2F7CF6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.set_author(name=f"Invite Tracker • {user.name}", icon_url=user.display_avatar.url)
+    embed.set_thumbnail(url=user.display_avatar.url)
+    embed.add_field(name=f"{inv_total} Total Invites", value=f"**{st['total']}**", inline=True)
+    embed.add_field(name=f"{inv_real} Real Invites", value=f"**{st['real']}**", inline=True)
+    embed.add_field(name=f"{inv_fake} Fake Invites", value=f"**{st['fake']}**", inline=True)
+    embed.add_field(name=f"{inv_left} Left Invites", value=f"**{st['left']}**", inline=True)
+    embed.set_footer(text="McxBot AI • Powered By RockSky1")
+    return embed
+
+
+def _invite_leaderboard_data(guild):
+    root = _inv_root()
+    rows = []
+    for uid, st in root["users"].items():
+        member = guild.get_member(int(uid)) if str(uid).isdigit() else None
+        total = int(st.get("total", 0))
+        real = int(st.get("real", 0))
+        fake = int(st.get("fake", 0))
+        left = int(st.get("left", 0))
+        if total + real + fake + left <= 0 and member is None:
+            continue
+        rows.append({"user": member, "uid": str(uid), "total": total, "real": real, "fake": fake, "left": left})
+    rows.sort(key=lambda r: (-r["real"], -r["total"], -r["left"], r["uid"]))
+    return rows
+
+
+def _invite_leaderboard_pages(guild, per_page: int = 8):
+    rows = _invite_leaderboard_data(guild)
+    inv_total = _inv_emoji(guild, "inv_total", "📨")
+    inv_real = _inv_emoji(guild, "inv_real", "✅")
+    inv_fake = _inv_emoji(guild, "inv_fake", "⚠️")
+    inv_left = _inv_emoji(guild, "inv_left", "🚪")
+    inv_top = _inv_emoji(guild, "inv_top", "🏆")
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    pages = []
+    if not rows:
+        emb = discord.Embed(
+            title=f"{inv_top} Invite Leaderboard",
+            description="Abhi tak koi invite track nahi hua. Members join hone ke baad yahan leaderboard dikhega.",
+            color=0xFACC15,
+        )
+        emb.set_footer(text="McxBot AI • Powered By RockSky1")
+        return [emb]
+    total_pages = (len(rows) + per_page - 1) // per_page
+    for p in range(total_pages):
+        chunk = rows[p * per_page:(p + 1) * per_page]
+        lines = []
+        for i, r in enumerate(chunk):
+            rank = p * per_page + i
+            medal = medals.get(rank, f"`#{rank + 1}`")
+            who = r["user"].mention if r["user"] else f"`{r['uid']}`"
+            lines.append(
+                f"{medal} {who}\n"
+                f"   {inv_real} **{r['real']}** Real  •  {inv_total} **{r['total']}** Total  •  "
+                f"{inv_fake} **{r['fake']}** Fake  •  {inv_left} **{r['left']}** Left"
+            )
+        emb = discord.Embed(
+            title=f"{inv_top} Invite Leaderboard",
+            description="\n\n".join(lines)[:4000],
+            color=0xFACC15,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_footer(text=f"McxBot AI • Powered By RockSky1 • Page {p + 1}/{total_pages}")
+        pages.append(emb)
+    return pages
+
+
+class InviteLeaderboardView(discord.ui.View):
+    def __init__(self, pages, guild):
+        super().__init__(timeout=240)
+        self.pages = pages
+        self.index = 0
+        prev_btn = discord.ui.Button(label="Previous", style=discord.ButtonStyle.secondary)
+        next_btn = discord.ui.Button(label="Next", style=discord.ButtonStyle.primary)
+        pe = _inv_partial(guild, "inv_prev")
+        ne = _inv_partial(guild, "inv_next")
+        if pe is not None:
+            prev_btn.emoji = pe
+        else:
+            prev_btn.emoji = "◀️"
+        if ne is not None:
+            next_btn.emoji = ne
+        else:
+            next_btn.emoji = "▶️"
+        prev_btn.callback = self._prev
+        next_btn.callback = self._next
+        self.prev_btn = prev_btn
+        self.next_btn = next_btn
+        self.add_item(prev_btn)
+        self.add_item(next_btn)
+        self._refresh()
+
+    def _refresh(self):
+        self.prev_btn.disabled = self.index <= 0
+        self.next_btn.disabled = self.index >= len(self.pages) - 1
+
+    async def _prev(self, interaction: discord.Interaction):
+        if self.index > 0:
+            self.index -= 1
+            self._refresh()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+    async def _next(self, interaction: discord.Interaction):
+        if self.index < len(self.pages) - 1:
+            self.index += 1
+            self._refresh()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+
+class InviteGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="invite", description="Invite tracker — apne/others invites aur leaderboard dekho")
+
+    @app_commands.command(name="me", description="Apne total, real, fake aur left invites dekho")
+    async def me(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        if interaction.guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.")
+            return
+        member = interaction.guild.get_member(interaction.user.id) or interaction.user
+        embed = await _invite_user_embed(interaction.guild, member)
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="user", description="Kisi user ke invites dekho")
+    async def user_cmd(self, interaction: discord.Interaction, user: discord.Member):
+        await interaction.response.defer()
+        if interaction.guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.")
+            return
+        embed = await _invite_user_embed(interaction.guild, user)
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="lb", description="Invite leaderboard (Next / Previous buttons)")
+    async def lb(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        if interaction.guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.")
+            return
+        pages = _invite_leaderboard_pages(interaction.guild)
+        view = InviteLeaderboardView(pages, interaction.guild) if len(pages) > 1 else None
+        await interaction.followup.send(embed=pages[0], view=view)
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -1609,6 +1930,7 @@ def create_bot(privileged: bool):
     tree.add_command(emoji_group)
     tree.add_command(AutoModGroup())
     tree.add_command(RolesGroup())
+    tree.add_command(InviteGroup())
 
     @tree.command(name="ai", description="Ask McxBot AI (staff = agentic actions). Attach image/GIF for vision analysis.")
     async def ai_command(interaction: discord.Interaction, prompt: str, private: bool = False,
@@ -1730,6 +2052,14 @@ def create_bot(privileged: bool):
     async def _startup_sync(client):
         asyncio.create_task(_ai_chat_scanner(client))
         asyncio.create_task(_yt_video_notifier(client))
+        async def _inv_init():
+            await client.wait_until_ready()
+            await asyncio.sleep(4)
+            g = client.get_guild(GUILD_ID)
+            if g:
+                await _invite_snapshot(g)
+                print("[+] Invite tracker: cache synced", flush=True)
+        asyncio.create_task(_inv_init())
         if LIMITED:
             print("[!] LIMITED MODE: privileged intents OFF -> using REST message polling AutoMod.", flush=True)
             print("    (Auto role sync on join still needs Server Members intent in Developer Portal.)", flush=True)
@@ -1809,6 +2139,10 @@ def create_bot(privileged: bool):
                 return
             if member.bot:
                 return
+            try:
+                await _track_invite_join(member)
+            except Exception as e:
+                print(f"[!] invite join track error: {e}", flush=True)
             role = _member_role(member.guild)
             if role and role not in member.roles:
                 try:
@@ -1842,6 +2176,15 @@ def create_bot(privileged: bool):
                 await _update_member_count(_api, str(GUILD_ID))
             except Exception:
                 pass
+
+        @client.event
+        async def on_member_remove(member: discord.Member):
+            if member.guild.id != GUILD_ID or member.bot:
+                return
+            try:
+                _track_invite_leave(member)
+            except Exception as e:
+                print(f"[!] invite leave track error: {e}", flush=True)
 
         @client.event
         async def on_member_update(before: discord.Member, after: discord.Member):
