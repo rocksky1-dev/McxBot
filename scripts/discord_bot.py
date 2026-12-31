@@ -846,14 +846,27 @@ def create_bot(privileged: bool):
     return client
 
 
-def _privileged_intents_enabled() -> bool:
+def _intents_flags() -> tuple[bool, bool]:
+    """Return (members_intent, message_content_intent) from application flags.
+
+    Discord sets GATEWAY_*_LIMITED bits (15/19) instead of full bits (14/18)
+    for apps under 100 guilds even when the intents ARE enabled in the portal,
+    so both variants must be accepted.
+    """
     try:
         app = _api().request("GET", "/applications/@me")
         flags = int(app.get("flags", 0))
-        return bool(flags & (1 << 14)) and bool(flags & (1 << 18))
+        members = bool(flags & ((1 << 14) | (1 << 15)))
+        content = bool(flags & ((1 << 18) | (1 << 19)))
+        return members, content
     except Exception as e:
         print(f"[!] Could not check application flags: {e}", flush=True)
-        return False
+        return False, False
+
+
+def _privileged_intents_enabled() -> bool:
+    members, content = _intents_flags()
+    return members and content
 
 
 async def _health_server():
