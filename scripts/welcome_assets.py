@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 FONT_BOLD = os.environ.get("MCX_FONT_BOLD", "/data/user/0/z.zerocode/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf")
 FONT_COND = os.environ.get("MCX_FONT_COND", "/data/user/0/z.zerocode/files/usr/share/fonts/TTF/DejaVuSansCondensed-Bold.ttf")
-LOGO_PATH = os.environ.get("MCX_LOGO_PATH", "/storage/emulated/0/Download/bot_mcx_walk.gif")
+LOGO_PATH = os.environ.get("MCX_LOGO_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "logo.gif"))
 ASSET_DIR = os.path.dirname(os.path.abspath(__file__)) + "/assets"
 BANNER_PATH = ASSET_DIR + "/welcome_banner.gif"
 
