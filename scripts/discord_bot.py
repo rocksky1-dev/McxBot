@@ -787,16 +787,29 @@ def _ai_actions_lines(actions):
     )[:1024]
 
 
+_BOT_AVATAR_URL: str = ""
+
+
+def _ai_brand_icon() -> str | None:
+    return _BOT_AVATAR_URL or None
+
+
 def _ai_result_embed(reply: str, actions: list, agent_mode: bool) -> discord.Embed:
     embed = discord.Embed(
-        title="🤖 McxBot AI",
         description=(reply or "Done.")[:4000],
         color=0x2F7CF6,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
+    embed.set_author(
+        name="McxBot AI Agent" if agent_mode else "McxBot AI",
+        icon_url=_ai_brand_icon(),
+    )
     if actions:
         embed.add_field(name="🛠 Tools Executed", value=_ai_actions_lines(actions) or "—", inline=False)
-    embed.set_footer(text="McxBot AI • Powered By RockSky1")
+    actions_count = len(actions or [])
+    embed.set_footer(
+        text=f"McxBot AI • Powered By RockSky1" + (f" • {actions_count} action(s)" if actions_count else "")
+    )
     return embed
 
 
@@ -812,10 +825,10 @@ def _ai_error_embed(error: str) -> discord.Embed:
     elif "(401)" in low or "(403)" in low:
         msg = "AI key invalid lag rahi hai. Render me `NVIDIA_API_KEY` check karo."
     emb = discord.Embed(
-        title="⚠️ McxBot AI",
         description=msg[:1000],
         color=0xEF4444,
     )
+    emb.set_author(name="McxBot AI", icon_url=_ai_brand_icon())
     emb.set_footer(text="McxBot AI • Powered By RockSky1")
     return emb
 
@@ -1337,6 +1350,12 @@ def create_bot(privileged: bool):
 
     @client.event
     async def on_ready():
+        global _BOT_AVATAR_URL
+        try:
+            if client.user and client.user.display_avatar:
+                _BOT_AVATAR_URL = client.user.display_avatar.url
+        except Exception:
+            pass
         guild_obj = discord.Object(id=GUILD_ID)
         try:
             tree.copy_global_to(guild=guild_obj)
