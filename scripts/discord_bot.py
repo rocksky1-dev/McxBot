@@ -34,6 +34,15 @@ from discord import app_commands
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from discord_server_setup import DiscordAPI  # noqa: E402
+from mcx_ai import (  # noqa: E402
+    AIError,
+    OWNER_ID as AI_OWNER_ID,
+    ai_configured,
+    ai_model_name,
+    compact as ai_compact,
+    run_agent,
+    run_chat,
+)
 import discord_upload_emoji_packs as pack  # noqa: E402
 
 GUILD_ID = int(os.environ.get("DISCORD_GUILD_ID", "1588073372632350734"))
@@ -711,6 +720,135 @@ def _welcome_payload(guild, member):
     return embed, file
 
 
+_AI_MEMORY = defaultdict(lambda: deque(maxlen=8))
+_AI_COOLDOWN: dict[int, float] = {}
+_AI_STAFF_HINTS = ("owner", "admin", "moderator", "helper", "content", "media", "bestie")
+_AI_STARTED_AT = time.time()
+
+
+def _is_ai_staff(member) -> bool:
+    """Owner/Admin/Mod/Helper + RockSky1 can use agentic AI actions."""
+    if member is None:
+        return False
+    if getattr(member, "id", None) == AI_OWNER_ID:
+        return True
+    guild = getattr(member, "guild", None)
+    if guild and member.id == guild.owner_id:
+        return True
+    perms = getattr(member, "guild_permissions", None)
+    if perms and (
+        perms.administrator or perms.manage_guild or perms.manage_roles
+        or perms.manage_messages or perms.moderate_members or perms.kick_members or perms.ban_members
+    ):
+        return True
+    try:
+        return any(
+            any(h in ai_compact(r.name) for h in _AI_STAFF_HINTS)
+            for r in member.roles if not r.is_default()
+        )
+    except Exception:
+        return False
+
+
+def _ai_actions_lines(actions):
+    return "\n".join(
+        f"{'✅' if a.get('ok') else '⚠️'} `{a.get('name')}`"
+        + (f" — {a.get('summary')}" if a.get("summary") else "")
+        for a in (actions or [])[:15]
+    )[:1024]
+
+
+def _ai_result_embed(reply: str, actions: list, agent_mode: bool) -> discord.Embed:
+    embed = discord.Embed(
+        title="🤖 MCX AI",
+        description=(reply or "Done.")[:4000],
+        color=0x2F7CF6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    if actions:
+        embed.add_field(name="🛠 Tools Executed", value=_ai_actions_lines(actions) or "—", inline=False)
+    embed.set_footer(text=f"{ai_model_name()} • {'Agent mode' if agent_mode else 'Chat'}")
+    return embed
+
+
+def _ai_error_embed(error: str) -> discord.Embed:
+    msg = str(error or "Unknown error")
+    if "NVIDIA_API_KEY" in msg or "not configured" in msg:
+        msg = "AI abhi configure nahi hai. Render environment me `NVIDIA_API_KEY` add karo, phir bot restart karo."
+    return discord.Embed(
+        title="⚠️ MCX AI",
+        description=msg[:1000],
+        color=0xEF4444,
+    )
+
+
+async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key=None):
+    if not ai_configured():
+        raise AIError("NVIDIA_API_KEY is not configured")
+    agent_mode = _is_ai_staff(actor)
+    if agent_mode:
+        try:
+            result = await run_agent(
+                guild, channel, actor, prompt,
+                client=client, state=STATE, save_state=lambda: save_state(STATE),
+                history=list(_AI_MEMORY[history_key]) if history_key else None,
+            )
+        except TypeError:
+            # backwards-compatible fallback if run_agent signature changes
+            result = await run_agent(guild, channel, actor, prompt, client=client, state=STATE)
+        reply = result.get("reply") or "Done."
+        actions = result.get("actions") or []
+        if history_key:
+            hist = _AI_MEMORY[history_key]
+            hist.append({"role": "user", "content": prompt[:1500]})
+            hist.append({"role": "assistant", "content": reply[:1500]})
+        return reply, actions, True
+    hist = _AI_MEMORY[history_key] if history_key else deque(maxlen=8)
+    reply = await run_chat(guild, actor, prompt, history=list(hist))
+    hist.append({"role": "user", "content": prompt[:1500]})
+    hist.append({"role": "assistant", "content": reply[:1500]})
+    return reply, [], False
+
+
+def _is_reply_to_bot(message: discord.Message, client) -> bool:
+    ref = getattr(message, "reference", None)
+    if not ref:
+        return False
+    resolved = getattr(ref, "resolved", None)
+    try:
+        return isinstance(resolved, discord.Message) and resolved.author.id == client.user.id
+    except Exception:
+        return False
+
+
+async def _handle_ai_mention(message: discord.Message, client):
+    if not ai_configured():
+        return
+    now = time.time()
+    if now - _AI_COOLDOWN.get(message.author.id, 0) < 3.0:
+        return
+    _AI_COOLDOWN[message.author.id] = now
+    prompt = (message.content or "")
+    if client.user:
+        prompt = prompt.replace(f"<@{client.user.id}>", "").replace(f"<@!{client.user.id}>", "")
+    prompt = prompt.strip()
+    if not prompt:
+        prompt = "Hello! Briefly introduce yourself and what you can do here."
+    key = (message.channel.id, message.author.id)
+    try:
+        async with message.channel.typing():
+            reply, actions, agent_mode = await _run_ai_for(
+                client, message.guild, message.channel, message.author, prompt, history_key=key
+            )
+        await message.reply(embed=_ai_result_embed(reply, actions, agent_mode), mention_author=False)
+    except Exception as e:
+        print(f"[!] AI mention reply failed: {e}", flush=True)
+        try:
+            await message.reply(embed=_ai_error_embed(str(e)), mention_author=False)
+        except Exception:
+            pass
+
+
 BOOSTER_ROLE_HINTS = ["ʙᴏᴏꜱᴛᴇʀ", "booster"]
 
 
@@ -802,6 +940,54 @@ def create_bot(privileged: bool):
     tree.add_command(AutoModGroup())
     tree.add_command(RolesGroup())
 
+    @tree.command(name="ai", description="Ask MCX AI — staff get agentic server actions (role assign, moderation, etc.)")
+    async def ai_command(interaction: discord.Interaction, prompt: str, private: bool = False):
+        await interaction.response.defer(ephemeral=bool(private), thinking=True)
+        if not ai_configured():
+            await interaction.followup.send(embed=_ai_error_embed("NVIDIA_API_KEY is not configured"), ephemeral=True)
+            return
+        if interaction.guild is None:
+            await interaction.followup.send(embed=_ai_error_embed("Use this command inside the MCXSUPERX server."), ephemeral=True)
+            return
+        key = (interaction.channel_id, interaction.user.id)
+        try:
+            reply, actions, agent_mode = await _run_ai_for(
+                client, interaction.guild, interaction.channel, interaction.user,
+                prompt, history_key=key,
+            )
+            embed = _ai_result_embed(reply, actions, agent_mode)
+            await interaction.followup.send(embed=embed, ephemeral=bool(private))
+        except Exception as e:
+            print(f"[!] /ai failed: {e}", flush=True)
+            await interaction.followup.send(embed=_ai_error_embed(str(e)), ephemeral=True)
+
+    @tree.command(name="ping", description="Check MCX BOT latency and live status")
+    async def ping_command(interaction: discord.Interaction):
+        latency = round((client.latency or 0) * 1000)
+        uptime = int(time.time() - _AI_STARTED_AT)
+        h, rem = divmod(uptime, 3600)
+        m, sec = divmod(rem, 60)
+        g = interaction.guild or client.get_guild(GUILD_ID)
+        emojis = {e.name: f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in (g.emojis if g else [])}
+        check = emojis.get("a_verified", "✅")
+        bolt = emojis.get("a_bolt", "⚡")
+        ai_txt = f"ON (`{ai_model_name()}`)" if ai_configured() else "OFF (NVIDIA_API_KEY missing)"
+        embed = discord.Embed(
+            title="🏓 PONG!",
+            description=(
+                f"{bolt} **Latency:** `{latency} ms`\n"
+                f"🟢 **Status:** Online {check}\n"
+                f"🤖 **AI:** {ai_txt}\n"
+                f"🛡️ **AutoMod:** {'ON' if STATE.get('enabled', True) else 'OFF'}\n"
+                f"⏱️ **Uptime:** `{h}h {m}m {sec}s`\n"
+                f"🚀 **Boosts:** `{g.premium_subscription_count if g else 0}` (Level {g.premium_tier if g else 0})"
+            ),
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_footer(text="MCXSUPERX • MCX BOT")
+        await interaction.response.send_message(embed=embed)
+
     @client.event
     async def on_ready():
         guild_obj = discord.Object(id=GUILD_ID)
@@ -815,12 +1001,13 @@ def create_bot(privileged: bool):
             await client.change_presence(
                 activity=discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="over MCXSUPERX • /automod • /emojis",
+                    name="over MCXSUPERX • /ai • /ping • /automod",
                 ),
                 status=discord.Status.online,
             )
         except Exception:
             pass
+        print(f"[+] AI: {'ON (' + ai_model_name() + ')' if ai_configured() else 'OFF (NVIDIA_API_KEY missing)'}", flush=True)
         await _startup_sync(client)
 
     async def _startup_sync(client):
@@ -870,6 +1057,9 @@ def create_bot(privileged: bool):
             if message.author.bot or not message.guild:
                 return
             if message.guild.id != GUILD_ID:
+                return
+            if client.user and (client.user in message.mentions or _is_reply_to_bot(message, client)):
+                await _handle_ai_mention(message, client)
                 return
             if not STATE.get("enabled", True):
                 return

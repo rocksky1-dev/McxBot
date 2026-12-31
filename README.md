@@ -9,6 +9,10 @@ Emoji manager, AutoMod (abuse/spam flood/invisible spam), auto role sync, animat
 - `/automod on|off|status|reset` — spam/abuse monitor with escalation: 1st → 5 min mute, 2nd → 10 min mute, 3rd+ → 1 day mute (resets after 24h)
 - `/roles sync` — give Member role to every member missing it
 - `/roles info` — role styling overview
+- `/ai <prompt>` — MCX AI assistant (NVIDIA NIM). Staff/owner get **agentic mode**: real server tools for role list/assign/remove/create/edit, moderation (timeout/kick/ban/purge), messages/DM, channel management, AutoMod toggle and more (44 tools). Normal members get AI chat.
+- `/ping` — latency + live bot status (AI, AutoMod, uptime, boosts)
+- Mention the bot or reply to its message to chat with AI (staff can also give natural-language commands like "give @user Helper role")
+- Custom welcome + boost messages (channel + DM), boost streak/level-up celebration, automatic Booster role
 - Animated welcome card on member join + auto Member role (needs Server Members intent)
 - Member-count voice channel updater (`📊・ᴍᴇᴍʙᴇʀꜱ: N`)
 - Full server setup script: roles, channels, AutoMod rules, profile, starter messages
@@ -16,6 +20,7 @@ Emoji manager, AutoMod (abuse/spam flood/invisible spam), auto role sync, animat
 ## Requirements
 - Python 3.10+
 - Bot token from [Discord Developer Portal](https://discord.com/developers/applications)
+- AI features use **NVIDIA NIM** (`NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`); add `NVIDIA_API_KEY` in Render env.
 - Enable **Message Content Intent** and **Server Members Intent** in Developer Portal → Bot → Privileged Gateway Intents for full AutoMod + welcome/auto-role on join.
 
 ## Invite the bot (important for slash commands)
@@ -27,6 +32,7 @@ https://discord.com/oauth2/authorize?client_id=1588077382986633358&scope=bot+app
 pip install -r requirements.txt
 export DISCORD_BOT_TOKEN="your-bot-token"
 export DISCORD_GUILD_ID="1588073372632350734"
+export NVIDIA_API_KEY="nvapi-your-key"   # AI ke liye (optional; bina key AI reply nahi karega)
 python3 scripts/discord_bot.py
 ```
 Without privileged intents the bot runs in LIMITED mode (slash commands + REST polling AutoMod still work).
