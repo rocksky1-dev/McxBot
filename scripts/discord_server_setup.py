@@ -197,6 +197,22 @@ ROLES = [
         ],
     },
     {
+        "key": "booster",
+        "name": "🚀 ┃ ʙᴏᴏꜱᴛᴇʀ",
+        "color": 0xFF73FA,
+        "hoist": True,
+        "mentionable": True,
+        "allow": [
+            "PRIORITY_SPEAKER",
+            "STREAM",
+            "REQUEST_TO_SPEAK",
+            "CREATE_PRIVATE_THREADS",
+            "USE_EXTERNAL_STICKERS",
+            "USE_SOUNDBOARD",
+            "USE_EMBEDDED_ACTIVITIES",
+        ],
+    },
+    {
         "key": "member",
         "name": "⛏️ ┃ ᴍᴇᴍʙᴇʀ",
         "color": 0x95A5A6,
