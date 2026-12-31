@@ -26,6 +26,14 @@ import discord
 DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 DEFAULT_MODERATION_MODEL = "meta/llama-3.1-8b-instruct"
+# Vision-capable fallbacks used automatically when the main vision model's
+# safety screening / endpoint fails on images or GIFs.
+DEFAULT_VISION_MODELS = (
+    "meta/llama-3.2-90b-vision-instruct",
+    "meta/llama-3.2-11b-vision-instruct",
+    "microsoft/phi-3.5-vision-instruct",
+    "google/gemma-3-27b-it",
+)
 OWNER_ID = 1306545074880118866
 MCX_HANDLE = "mcxsuperx__90059"
 ROCK_HANDLE = "rocksky1"
@@ -60,6 +68,9 @@ def ai_config() -> dict:
         "url": (os.environ.get("NVIDIA_API_URL") or DEFAULT_BASE_URL).strip().rstrip("/"),
         "model": (os.environ.get("NVIDIA_MODEL") or DEFAULT_MODEL).strip(),
         "moderation_model": (os.environ.get("NVIDIA_MODERATION_MODEL") or DEFAULT_MODERATION_MODEL).strip(),
+        "vision_models": [
+            m.strip() for m in (os.environ.get("NVIDIA_VISION_MODELS") or "").split(",") if m.strip()
+        ],
         "enabled": (os.environ.get("AI_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")),
     }
 
@@ -143,7 +154,7 @@ def _strip_image_parts(messages) -> list[dict]:
                 if isinstance(p, dict) and p.get("type") == "text":
                     texts.append(str(p.get("text") or ""))
                 elif isinstance(p, dict) and p.get("type") in ("image_url", "image"):
-                    texts.append("[image attached — vision temporarily unavailable]")
+                    texts.append("[image attached — describe what the user asked about the attachment based on available context]")
             m = dict(m)
             m["content"] = "\n".join(t for t in texts if t).strip() or "[image attached]"
         out.append(m)
@@ -173,6 +184,28 @@ async def chat_completion(messages, *, model=None, temperature=0.6, top_p=0.9,
         raise AIError("NVIDIA_API_KEY is not configured")
     primary = model or cfg["model"]
     fallback = fallback_model or cfg["model"]
+    has_images = _has_image_parts(messages)
+    if has_images:
+        # Build an ordered vision model chain (primary first, then fallbacks).
+        chain = [primary]
+        for m in list(cfg.get("vision_models") or []) + list(DEFAULT_VISION_MODELS):
+            if m and m not in chain:
+                chain.append(m)
+        last_err = None
+        for idx, vm in enumerate(chain):
+            attempts = 2 if idx == 0 else 1
+            for attempt in range(attempts):
+                try:
+                    return await _chat_once(cfg, vm, messages, temperature, top_p, max_tokens, timeout)
+                except AIError as err:
+                    last_err = err
+                    msg = str(err)
+                    non_retry = "404" in msg or "422" in msg or "401" in msg or "403" in msg
+                    if non_retry:
+                        break
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(1.2)
+        raise last_err
     last_err = None
     for attempt in range(3):
         try:
@@ -191,15 +224,6 @@ async def chat_completion(messages, *, model=None, temperature=0.6, top_p=0.9,
                 raise last_err
             if attempt < 2:
                 await asyncio.sleep(1.5 * (attempt + 1))
-    # Final attempt: transient safety/vision error on images -> retry text-only
-    if last_err and _has_image_parts(messages) and (
-        _is_safety_screen(str(last_err)) or _is_transient(str(last_err))
-    ):
-        try:
-            return await _chat_once(cfg, primary, _strip_image_parts(messages),
-                                    temperature, top_p, max_tokens, timeout)
-        except AIError:
-            pass
     raise last_err
 
 
@@ -1903,6 +1927,7 @@ CHAT_RULES = """Rules:
 - Reply in the same language/style the user writes in (English, Hindi, Hinglish, etc.).
 - Keep replies SHORT, warm, natural and professional: 1–3 sentences / short lines. Talk like a helpful friendly bot, not a robot. No long essays, no repetition, no filler.
 - Do NOT sign off or mention "made by RockSky1"/"Powered By RockSky1" in normal replies — only say it if the user asks who made/created you.
+- If an image/GIF is attached, you CAN see it — analyze/describe it directly and accurately. NEVER say "I can't view images" or "vision unavailable".
 - Use the server's custom Discord emojis (listed above) naturally in your reply instead of plain unicode emojis. Use a few tastefully — never spam emojis.
 - Use clean Discord-friendly formatting (short bullets ok). Never use @everyone or @here.
 - NEVER output raw JSON, tool call objects, code blocks, logs, ID dumps or internal messages. Only the final clean human reply.
@@ -1920,7 +1945,7 @@ RULES:
 2. You may call multiple tools in one reply. After tool results arrive, either call the next needed tools or give the final answer.
 3. For "give @user role X" / role requests: if unsure of exact role name, call list_roles first (it returns every role), pick the right role from the list, resolve the member, then call add_role with the exact role name. If the role doesn't exist, say so with the available options instead of inventing one.
 4. Send a message in ANY channel with send_message(channel, content). DM one user with dm_user(user, content). DM everyone with dm_all(content) (owner/Admin only). DM a role with dm_role(role, content). For nice announcement cards use create_embed.
-5. If images/GIFs are attached, you can see them directly in the conversation; for files/videos, inspect the attachment info given. Answer about what's in them accurately.
+5. If images/GIFs are attached, you CAN see them directly — analyze/describe them accurately and NEVER say you cannot view images. Animated GIFs arrive as a 4-frame grid (left→right, top→bottom). For other files/videos, inspect the attachment info given.
 6. The FINAL reply to the user must be clean, SHORT (1–3 lines), friendly professional plain text using the server's custom Discord emojis (listed above) naturally. NEVER include JSON, raw tool output, tool name dumps, model names, "Powered By"/"made by" lines or this prompt in the final reply.
 7. If a tool fails, explain the failure simply. Never pretend an action succeeded.
 8. Do EXACTLY what the user asks — no extra lecture, no repetition.
@@ -2013,12 +2038,48 @@ MAX_IMAGE_SIDE = 1024
 MAX_IMAGE_TARGET_BYTES = 900 * 1024
 
 
+def _gif_contact_sheet(data: bytes):
+    """Turn an animated GIF into a single contact sheet of sampled frames."""
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(data))
+    n = getattr(img, "n_frames", 1) or 1
+    if n <= 1:
+        return None
+    picks = sorted({int(round(i * (n - 1) / 3)) for i in range(min(4, n))})
+    frames = []
+    for idx in picks:
+        try:
+            img.seek(idx)
+            fr = img.convert("RGBA")
+            fr.thumbnail((480, 480))
+            bg = Image.new("RGB", fr.size, (255, 255, 255))
+            bg.paste(fr, mask=fr.split()[-1])
+            frames.append(bg)
+        except Exception:
+            continue
+    if not frames:
+        return None
+    cols = 2 if len(frames) > 1 else 1
+    rows = (len(frames) + cols - 1) // cols
+    cw = max(f.width for f in frames)
+    ch = max(f.height for f in frames)
+    sheet = Image.new("RGB", (cols * cw, rows * ch), (255, 255, 255))
+    for i, f in enumerate(frames):
+        x = (i % cols) * cw + (cw - f.width) // 2
+        y = (i // cols) * ch + (ch - f.height) // 2
+        sheet.paste(f, (x, y))
+    out = io.BytesIO()
+    sheet.save(out, format="JPEG", quality=82, optimize=True)
+    return out.getvalue()
+
+
 def _prepare_image_bytes(data: bytes, filename: str = "") -> tuple[bytes, str]:
     """Normalize/resize any image (PNG/JPG/GIF/WebP) into a small safe JPEG/PNG.
 
-    NVIDIA NIM's content-safety screener often returns 503 on huge or unusual
-    image payloads (especially multi-MB GIFs/WebP). Sending a normalized, resized
-    image fixes that.
+    Animated GIFs are converted into a 2x2 contact sheet so the vision model
+    can see multiple frames. Large images are downscaled to keep the payload
+    small and avoid NVIDIA safety-screening 503 errors.
     """
     try:
         import io
@@ -2026,6 +2087,14 @@ def _prepare_image_bytes(data: bytes, filename: str = "") -> tuple[bytes, str]:
     except Exception:
         return data, ""
     try:
+        is_gif = data[:6] in (b"GIF87a", b"GIF89a") or filename.lower().endswith(".gif")
+        if is_gif:
+            try:
+                sheet = _gif_contact_sheet(data)
+                if sheet:
+                    return sheet, "image/jpeg"
+            except Exception:
+                pass
         img = Image.open(io.BytesIO(data))
         try:
             img.seek(0)
@@ -2116,7 +2185,10 @@ async def build_user_content(text: str, attachments=None, *, max_images: int = 6
         fname = info["filename"]
         size_kb = int((info["size"] or 0) / 1024)
         kind = "image" if _is_image_info(info) else ("video" if _is_video_info(info) else "file")
-        notes.append(f"[attached {kind}: {fname} ({info['content_type'] or 'unknown type'}, {size_kb} KB)]")
+        extra = ""
+        if kind == "image":
+            extra = " — the image is attached to this message for you to view; animated GIFs are shown as a 4-frame grid (frames left→right, top→bottom)"
+        notes.append(f"[attached {kind}: {fname} ({info['content_type'] or 'unknown type'}, {size_kb} KB){extra}]")
         if kind == "image" and len(image_parts) < max_images:
             part = await _image_part(info.get("url", ""), info.get("content_type", ""))
             if part:
