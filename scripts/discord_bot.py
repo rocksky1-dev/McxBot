@@ -856,6 +856,28 @@ def _privileged_intents_enabled() -> bool:
         return False
 
 
+async def _health_server():
+    """Bind an HTTP port so hosts like Render detect the service as live."""
+    port = int(os.environ.get("PORT", "8080"))
+    try:
+        from aiohttp import web
+    except Exception as e:
+        print(f"[!] Health server skipped (aiohttp missing): {e}", flush=True)
+        return
+
+    async def ok(_request):
+        return web.Response(text="MCX BOT is alive ✅")
+
+    app = web.Application()
+    app.router.add_get("/", ok)
+    app.router.add_get("/health", ok)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"[+] Health server listening on 0.0.0.0:{port}", flush=True)
+
+
 def main():
     global STATE
     if not TOKEN:
@@ -873,7 +895,15 @@ def main():
             flush=True,
         )
     bot = create_bot(privileged)
-    bot.run(TOKEN, log_handler=None)
+
+    async def _run():
+        asyncio.create_task(_health_server())
+        await bot.start(TOKEN)
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
