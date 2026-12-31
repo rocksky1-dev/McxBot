@@ -39,6 +39,7 @@ from mcx_ai import (  # noqa: E402
     OWNER_ID as AI_OWNER_ID,
     ai_configured,
     ai_model_name,
+    analyze_messages_for_moderation,
     compact as ai_compact,
     run_agent,
     run_chat,
@@ -767,7 +768,7 @@ def _ai_result_embed(reply: str, actions: list, agent_mode: bool) -> discord.Emb
     )
     if actions:
         embed.add_field(name="🛠 Tools Executed", value=_ai_actions_lines(actions) or "—", inline=False)
-    embed.set_footer(text=f"{ai_model_name()} • {'Agent mode' if agent_mode else 'Chat'}")
+    embed.set_footer(text=f"McxBot • Made by RockSky1 • {ai_model_name()} • {'Agent mode' if agent_mode else 'Chat'}")
     return embed
 
 
@@ -782,20 +783,17 @@ def _ai_error_embed(error: str) -> discord.Embed:
     )
 
 
-async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key=None):
+async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key=None, attachments=None):
     if not ai_configured():
         raise AIError("NVIDIA_API_KEY is not configured")
     agent_mode = _is_ai_staff(actor)
     if agent_mode:
-        try:
-            result = await run_agent(
-                guild, channel, actor, prompt,
-                client=client, state=STATE, save_state=lambda: save_state(STATE),
-                history=list(_AI_MEMORY[history_key]) if history_key else None,
-            )
-        except TypeError:
-            # backwards-compatible fallback if run_agent signature changes
-            result = await run_agent(guild, channel, actor, prompt, client=client, state=STATE)
+        result = await run_agent(
+            guild, channel, actor, prompt,
+            client=client, state=STATE, save_state=lambda: save_state(STATE),
+            history=list(_AI_MEMORY[history_key]) if history_key else None,
+            attachments=attachments,
+        )
         reply = result.get("reply") or "Done."
         actions = result.get("actions") or []
         if history_key:
@@ -804,7 +802,7 @@ async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key
             hist.append({"role": "assistant", "content": reply[:1500]})
         return reply, actions, True
     hist = _AI_MEMORY[history_key] if history_key else deque(maxlen=8)
-    reply = await run_chat(guild, actor, prompt, history=list(hist))
+    reply = await run_chat(guild, actor, prompt, history=list(hist), attachments=attachments)
     hist.append({"role": "user", "content": prompt[:1500]})
     hist.append({"role": "assistant", "content": reply[:1500]})
     return reply, [], False
@@ -838,7 +836,8 @@ async def _handle_ai_mention(message: discord.Message, client):
     try:
         async with message.channel.typing():
             reply, actions, agent_mode = await _run_ai_for(
-                client, message.guild, message.channel, message.author, prompt, history_key=key
+                client, message.guild, message.channel, message.author, prompt,
+                history_key=key, attachments=list(message.attachments) if message.attachments else None,
             )
         await message.reply(embed=_ai_result_embed(reply, actions, agent_mode), mention_author=False)
     except Exception as e:
@@ -924,6 +923,152 @@ async def _handle_boost(guild, member):
         print(f"[!] boost DM skipped for {member}: {e}", flush=True)
 
 
+_AI_SCAN_LAST: dict[int, int] = {}
+_AI_SCAN_HANDLED: set[str] = set()
+_AI_SCAN_EXCLUDE_HINTS = (
+    "modlog", "botcommand", "rules", "announcement", "social", "boost", "welcome",
+    "ticket", "owner", "admin", "staff", "log", "private", "application",
+)
+_AI_SCAN_EXCLUDE_CATEGORIES = ("staff", "admin", "owner", "mod", "log", "private")
+
+
+def _ai_scan_targets(guild):
+    out = []
+    for ch in guild.channels:
+        if not isinstance(ch, discord.TextChannel):
+            continue
+        cname = ai_compact(ch.name)
+        if any(h in cname for h in _AI_SCAN_EXCLUDE_HINTS):
+            continue
+        cat = ai_compact(ch.category.name) if getattr(ch, "category", None) else ""
+        if any(h in cat for h in _AI_SCAN_EXCLUDE_CATEGORIES):
+            continue
+        try:
+            default_perm = ch.permissions_for(guild.default_role).send_messages
+            if not default_perm:
+                role_allowed = any(
+                    o.send_messages is True
+                    for target, o in ch.overwrites.items()
+                    if isinstance(target, discord.Role) and not target.is_default()
+                )
+                if not role_allowed:
+                    continue
+        except Exception:
+            pass
+        out.append(ch)
+    return out
+
+
+async def _apply_ai_scan_verdict(client, guild, channel, messages, item):
+    mid = str(item.get("msg_id") or "")
+    msg = next((m for m in messages if str(m.id) == mid), None)
+    if msg is None:
+        return
+    if mid in _AI_SCAN_HANDLED:
+        return
+    _AI_SCAN_HANDLED.add(mid)
+    if len(_AI_SCAN_HANDLED) > 1000:
+        _AI_SCAN_HANDLED.clear()
+    sev = str(item.get("severity") or "medium").lower()
+    action = str(item.get("action") or "review").lower()
+    reason = str(item.get("reason") or "Inappropriate content")[:300]
+    taken = []
+    member = msg.author if isinstance(msg.author, discord.Member) else guild.get_member(msg.author.id)
+    wants_timeout = sev in ("high", "medium") or action in ("timeout", "delete_timeout")
+    if wants_timeout and member and not member.bot and member.id != guild.owner_id:
+        try:
+            me = guild.me
+            if me and me.top_role and member.top_role and me.top_role.position > member.top_role.position:
+                await member.timeout(datetime.timedelta(minutes=5), reason=f"AI Auto-Mod: {reason}")
+                taken.append("⏱️ 5 minutes timeout applied")
+            else:
+                taken.append("⚠️ Timeout skipped (role hierarchy)")
+        except Exception as e:
+            taken.append(f"⚠️ Timeout failed: {e}")
+    wants_delete = action in ("delete", "delete_timeout") or (sev == "high" and action != "review")
+    if wants_delete:
+        try:
+            await msg.delete()
+            taken.append("🗑️ Message deleted")
+        except Exception as e:
+            taken.append(f"⚠️ Delete failed: {e}")
+    if not taken:
+        taken.append("👁️ Flagged for moderator review")
+
+    modlog = _find_channel(guild, MODLOG_CHANNEL_HINTS)
+    color = 0xEF4444 if sev == "high" else (0xF59E0B if sev == "medium" else 0x1677FF)
+    proof = (msg.content or "").strip()[:600] or "(attachment only)"
+    att_links = [a.url for a in msg.attachments][:5]
+    lines = [
+        f"👤 **User:** {msg.author.mention} (`{msg.author}` | `{msg.author.id}`)",
+        f"📍 **Channel:** {channel.mention}",
+        f"🧠 **AI Reason:** {reason}",
+        f"⚙️ **Action Taken:** {' • '.join(taken)}",
+        f"🔗 **Jump:** [Open Message]({msg.jump_url})",
+        f"📝 **Proof:**\n>>> {proof}",
+    ]
+    if att_links:
+        lines.append("🖼️ **Attachments:** " + " • ".join(f"[file {i + 1}]({u})" for i, u in enumerate(att_links)))
+    embed = discord.Embed(
+        title=f"🚨 AI Chat Mod Report ({sev.upper()})",
+        description="\n".join(lines)[:4000],
+        color=color,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.set_thumbnail(url=msg.author.display_avatar.url)
+    embed.set_footer(text="McxBot • Made by RockSky1 • AI Vision Scanner (60s)")
+    if modlog:
+        try:
+            await modlog.send(
+                content=f"🚨 AI Auto-Mod action on {msg.author.mention}" if wants_timeout else None,
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+            )
+        except Exception as e:
+            print(f"[!] AI modlog send failed: {e}", flush=True)
+    print(f"[AI-MOD] {sev.upper()} {msg.author} in #{channel.name}: {reason} -> {'; '.join(taken)}", flush=True)
+
+
+async def _ai_chat_scanner(client):
+    """Every 60s: scan new messages (text + images/GIFs) in member chat channels."""
+    if not ai_configured():
+        print("[!] AI chat scanner OFF (NVIDIA_API_KEY missing)", flush=True)
+        return
+    print("[+] AI chat scanner: ON (60s interval, vision enabled)", flush=True)
+    await client.wait_until_ready()
+    while not client.is_closed():
+        try:
+            guild = client.get_guild(GUILD_ID)
+            if guild:
+                for ch in _ai_scan_targets(guild):
+                    try:
+                        last = _AI_SCAN_LAST.get(ch.id)
+                        if last is None:
+                            latest = [m async for m in ch.history(limit=1)]
+                            _AI_SCAN_LAST[ch.id] = int(latest[0].id) if latest else 0
+                            continue
+                        kwargs = {"limit": 100}
+                        if last:
+                            kwargs["after"] = discord.Object(id=last)
+                        fetched = [m async for m in ch.history(**kwargs)]
+                        if fetched:
+                            _AI_SCAN_LAST[ch.id] = max(int(m.id) for m in fetched)
+                        human = [
+                            m for m in fetched
+                            if not m.author.bot and ((m.content or "").strip() or m.attachments)
+                        ]
+                        if not human:
+                            continue
+                        flagged = await analyze_messages_for_moderation(guild, ch, human)
+                        for item in flagged[:10]:
+                            await _apply_ai_scan_verdict(client, guild, ch, human, item)
+                    except Exception as e:
+                        print(f"[!] AI scan error in #{getattr(ch, 'name', ch)}: {e}", flush=True)
+        except Exception as e:
+            print(f"[!] AI scanner loop error: {e}", flush=True)
+        await asyncio.sleep(60)
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -940,8 +1085,9 @@ def create_bot(privileged: bool):
     tree.add_command(AutoModGroup())
     tree.add_command(RolesGroup())
 
-    @tree.command(name="ai", description="Ask MCX AI — staff get agentic server actions (role assign, moderation, etc.)")
-    async def ai_command(interaction: discord.Interaction, prompt: str, private: bool = False):
+    @tree.command(name="ai", description="Ask McxBot AI (staff = agentic actions). Attach image/GIF for vision analysis.")
+    async def ai_command(interaction: discord.Interaction, prompt: str, private: bool = False,
+                         file: discord.Attachment = None):
         await interaction.response.defer(ephemeral=bool(private), thinking=True)
         if not ai_configured():
             await interaction.followup.send(embed=_ai_error_embed("NVIDIA_API_KEY is not configured"), ephemeral=True)
@@ -950,10 +1096,11 @@ def create_bot(privileged: bool):
             await interaction.followup.send(embed=_ai_error_embed("Use this command inside the MCXSUPERX server."), ephemeral=True)
             return
         key = (interaction.channel_id, interaction.user.id)
+        attachments = [file] if file is not None else None
         try:
             reply, actions, agent_mode = await _run_ai_for(
                 client, interaction.guild, interaction.channel, interaction.user,
-                prompt, history_key=key,
+                prompt, history_key=key, attachments=attachments,
             )
             embed = _ai_result_embed(reply, actions, agent_mode)
             await interaction.followup.send(embed=embed, ephemeral=bool(private))
@@ -1001,7 +1148,7 @@ def create_bot(privileged: bool):
             await client.change_presence(
                 activity=discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="over MCXSUPERX • /ai • /ping • /automod",
+                    name="over MCXSUPERX • /ai • /ping • McxBot by RockSky1",
                 ),
                 status=discord.Status.online,
             )
@@ -1011,6 +1158,7 @@ def create_bot(privileged: bool):
         await _startup_sync(client)
 
     async def _startup_sync(client):
+        asyncio.create_task(_ai_chat_scanner(client))
         if LIMITED:
             print("[!] LIMITED MODE: privileged intents OFF -> using REST message polling AutoMod.", flush=True)
             print("    (Auto role sync on join still needs Server Members intent in Developer Portal.)", flush=True)

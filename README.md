@@ -9,7 +9,9 @@ Emoji manager, AutoMod (abuse/spam flood/invisible spam), auto role sync, animat
 - `/automod on|off|status|reset` — spam/abuse monitor with escalation: 1st → 5 min mute, 2nd → 10 min mute, 3rd+ → 1 day mute (resets after 24h)
 - `/roles sync` — give Member role to every member missing it
 - `/roles info` — role styling overview
-- `/ai <prompt>` — MCX AI assistant (NVIDIA NIM). Staff/owner get **agentic mode**: real server tools for role list/assign/remove/create/edit, moderation (timeout/kick/ban/purge), messages/DM, channel management, AutoMod toggle and more (44 tools). Normal members get AI chat.
+- `/ai <prompt>` — **McxBot** AI assistant (NVIDIA NIM, made by RockSky1). Staff/owner get **agentic mode** with **58 real tools**: roles (list/assign/remove/create/edit/move/bulk), moderation (timeout/kick/ban/warn/purge), send message in any channel, DM one user / role / everyone, channel & thread management, emoji upload/delete, embeds, audit log, AutoMod toggle and more. Normal members get AI chat.
+- **Vision:** attach an image/GIF to `/ai` or mention/reply to the bot with media — McxBot analyzes it.
+- **AI 60s chat scanner:** every minute new messages in member chat channels (text + images/GIFs) are analyzed; abuse/NSFW/scam gets instant 5-min timeout + full report in `mod-logs` (McxBot • Made by RockSky1).
 - `/ping` — latency + live bot status (AI, AutoMod, uptime, boosts)
 - Mention the bot or reply to its message to chat with AI (staff can also give natural-language commands like "give @user Helper role")
 - Custom welcome + boost messages (channel + DM), boost streak/level-up celebration, automatic Booster role
