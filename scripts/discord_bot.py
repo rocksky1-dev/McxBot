@@ -1124,6 +1124,204 @@ async def _handle_boost(guild, member):
         print(f"[!] boost DM skipped for {member}: {e}", flush=True)
 
 
+_YT_CHANNEL_ID_CACHE: str = ""
+
+
+def _yt_channel_id() -> str:
+    return (os.environ.get("YOUTUBE_CHANNEL_ID") or _YT_CHANNEL_ID_CACHE or "").strip()
+
+
+async def _resolve_yt_channel_id() -> str:
+    global _YT_CHANNEL_ID_CACHE
+    env_id = (os.environ.get("YOUTUBE_CHANNEL_ID") or "").strip()
+    if env_id:
+        _YT_CHANNEL_ID_CACHE = env_id
+        return env_id
+    if _YT_CHANNEL_ID_CACHE:
+        return _YT_CHANNEL_ID_CACHE
+    try:
+        import aiohttp
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"}
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+            for url in (YOUTUBE_URL, YOUTUBE_VIDEOS):
+                try:
+                    async with sess.get(url) as resp:
+                        html = await resp.text()
+                    m = re.search(r'"channelId"\s*:\s*"(UC[a-zA-Z0-9_-]{20,})"', html)
+                    if not m:
+                        m = re.search(r'channel/(UC[a-zA-Z0-9_-]{20,})', html)
+                    if m:
+                        _YT_CHANNEL_ID_CACHE = m.group(1)
+                        print(f"[+] YouTube channel ID resolved: {_YT_CHANNEL_ID_CACHE}", flush=True)
+                        return _YT_CHANNEL_ID_CACHE
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"[!] YouTube channel ID resolve failed: {e}", flush=True)
+    return ""
+
+
+async def _fetch_yt_feed(channel_id: str) -> list[dict]:
+    import aiohttp
+    import xml.etree.ElementTree as ET
+    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    headers = {"User-Agent": "Mozilla/5.0 McxBot/1.0", "Accept": "application/atom+xml, application/xml, text/xml"}
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+        async with sess.get(url) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"YouTube feed HTTP {resp.status}")
+            text = await resp.text()
+    root = ET.fromstring(text)
+    ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "yt": "http://www.youtube.com/xml/schemas/2015",
+        "media": "http://search.yahoo.com/mrss/",
+    }
+    out = []
+    for entry in root.findall("atom:entry", ns):
+        vid_el = entry.find("yt:videoId", ns)
+        title_el = entry.find("atom:title", ns)
+        pub_el = entry.find("atom:published", ns)
+        link_el = entry.find("atom:link", ns)
+        author_el = entry.find("atom:author/atom:name", ns)
+        thumb_el = entry.find("media:group/media:thumbnail", ns)
+        desc_el = entry.find("media:group/media:description", ns)
+        vid = (vid_el.text if vid_el is not None else "") or ""
+        if not vid:
+            continue
+        out.append({
+            "id": vid.strip(),
+            "title": (title_el.text if title_el is not None else "New video") or "New video",
+            "published": (pub_el.text if pub_el is not None else "") or "",
+            "url": (link_el.get("href") if link_el is not None else f"https://www.youtube.com/watch?v={vid}"),
+            "author": (author_el.text if author_el is not None else "MCXSUPERX") or "MCXSUPERX",
+            "thumbnail": (thumb_el.get("url") if thumb_el is not None else f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"),
+            "description": (desc_el.text if desc_el is not None else "") or "",
+        })
+    return out
+
+
+def _find_new_videos_channel(guild):
+    env_id = extract_id(os.environ.get("NEW_VIDEO_CHANNEL_ID") or "")
+    if env_id:
+        ch = guild.get_channel(env_id)
+        if ch is not None:
+            return ch
+    for ch in guild.text_channels:
+        c = ai_compact(ch.name)
+        if "newvideo" in c or ("new" in c and "video" in c):
+            return ch
+    for ch in guild.text_channels:
+        c = ai_compact(ch.name)
+        if "youtube" in c or "ytnotif" in c or "video" in c:
+            return ch
+    return None
+
+
+def _yt_notify_embed(video: dict) -> discord.Embed:
+    title = video.get("title") or "New video"
+    vid = video.get("id")
+    url = video.get("url") or f"https://www.youtube.com/watch?v={vid}"
+    desc = (video.get("description") or "").strip()
+    if len(desc) > 300:
+        desc = desc[:300].rstrip() + "…"
+    thumb = video.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
+    embed = discord.Embed(
+        title=f"🎬 {title}",
+        url=url,
+        description=(
+            (f"{desc}\n\n" if desc else "")
+            + f"🔥 **Naya video aa gaya hai!** Full video dekho aur channel subscribe karo 👇\n"
+            + f"▶️ {YOUTUBE_URL}"
+        )[:4000],
+        color=0xFF0033,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.set_author(name=f"{video.get('author') or 'MCXSUPERX'} • YouTube", url=YOUTUBE_URL)
+    if thumb:
+        embed.set_image(url=thumb)
+    embed.set_footer(text="McxBot AI • Powered By RockSky1")
+    return embed
+
+
+class _YTWatchView(discord.ui.View):
+    def __init__(self, url: str):
+        super().__init__(timeout=None)
+        self.add_item(discord.ui.Button(
+            label="Watch on YouTube", style=discord.ButtonStyle.link, url=url,
+            emoji="▶️",
+        ))
+
+
+async def _send_yt_notification(guild, channel, video):
+    embed = _yt_notify_embed(video)
+    url = video.get("url") or f"https://www.youtube.com/watch?v={video.get('id')}"
+    me = guild.me
+    can_everyone = bool(me and channel.permissions_for(me).mention_everyone)
+    content = "🎬 @everyone **New Video Uploaded!** 🔥" if can_everyone else "🎬 **New Video Uploaded!** 🔥"
+    msg = await channel.send(
+        content=content,
+        embed=embed,
+        view=_YTWatchView(url),
+        allowed_mentions=discord.AllowedMentions(everyone=can_everyone, roles=False, users=False),
+    )
+    try:
+        await msg.pin(reason="New YouTube video notification")
+    except Exception:
+        pass
+    print(f"[YT] Notified new video: {video.get('title')} ({video.get('id')})", flush=True)
+
+
+async def _yt_video_notifier(client):
+    """Poll MCXSUPERX's YouTube RSS feed and post new videos with @everyone + Watch button."""
+    interval = max(60, int(os.environ.get("YOUTUBE_POLL_SECONDS", "300")))
+    await client.wait_until_ready()
+    await asyncio.sleep(8)
+    cid = await _resolve_yt_channel_id()
+    if not cid:
+        print("[!] YouTube notifier OFF: could not resolve channel ID (set YOUTUBE_CHANNEL_ID in env)", flush=True)
+        return
+    print(f"[+] YouTube video notifier: ON (every {interval}s, channel {cid})", flush=True)
+    while not client.is_closed():
+        try:
+            guild = client.get_guild(GUILD_ID)
+            if guild is None:
+                await asyncio.sleep(interval)
+                continue
+            videos = await _fetch_yt_feed(cid)
+            if videos:
+                state = STATE
+                last_id = str(state.get("yt_last_video_id") or "")
+                if not last_id:
+                    # First run: baseline latest video, don't spam old uploads
+                    state["yt_last_video_id"] = videos[0]["id"]
+                    save_state(state)
+                    print(f"[YT] Baseline set to latest video: {videos[0]['id']}", flush=True)
+                else:
+                    new_videos = []
+                    for v in videos:
+                        if v["id"] == last_id:
+                            break
+                        new_videos.append(v)
+                    if new_videos:
+                        channel = _find_new_videos_channel(guild)
+                        if channel is None:
+                            print("[!] YouTube notifier: New Videos channel not found", flush=True)
+                        else:
+                            for v in reversed(new_videos[:3]):
+                                try:
+                                    await _send_yt_notification(guild, channel, v)
+                                except Exception as e:
+                                    print(f"[!] YT notify send failed: {e}", flush=True)
+                        state["yt_last_video_id"] = videos[0]["id"]
+                        save_state(state)
+        except Exception as e:
+            print(f"[!] YouTube notifier error: {e}", flush=True)
+        await asyncio.sleep(interval)
+
+
 _AI_SCAN_LAST: dict[int, int] = {}
 _AI_SCAN_HANDLED: set[str] = set()
 _AI_SCAN_EXCLUDE_HINTS = (
@@ -1400,6 +1598,7 @@ def create_bot(privileged: bool):
 
     async def _startup_sync(client):
         asyncio.create_task(_ai_chat_scanner(client))
+        asyncio.create_task(_yt_video_notifier(client))
         if LIMITED:
             print("[!] LIMITED MODE: privileged intents OFF -> using REST message polling AutoMod.", flush=True)
             print("    (Auto role sync on join still needs Server Members intent in Developer Portal.)", flush=True)
