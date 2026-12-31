@@ -18,6 +18,10 @@ Emoji manager, AutoMod (abuse/spam flood/invisible spam), auto role sync, animat
 - Bot token from [Discord Developer Portal](https://discord.com/developers/applications)
 - Enable **Message Content Intent** and **Server Members Intent** in Developer Portal → Bot → Privileged Gateway Intents for full AutoMod + welcome/auto-role on join.
 
+## Invite the bot (important for slash commands)
+Re-invite with **both** `bot` and `applications.commands` scopes, otherwise slash commands won't appear/respond:
+https://discord.com/oauth2/authorize?client_id=1588077382986633358&scope=bot+applications.commands&permissions=8
+
 ## Run
 ```bash
 pip install -r requirements.txt
