@@ -1597,6 +1597,45 @@ def create_bot(privileged: bool):
             print(f"[!] /ai failed: {e}", flush=True)
             await interaction.followup.send(embed=_ai_error_embed(str(e)), ephemeral=True)
 
+    @tree.command(name="new-video", description="Test: post the latest YouTube video notification now (staff only)")
+    async def new_video_command(interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if interaction.guild is None:
+            await interaction.followup.send(embed=_ai_error_embed("Use this inside the MCXSUPERX server."), ephemeral=True)
+            return
+        member = interaction.user if isinstance(interaction.user, discord.Member) else interaction.guild.get_member(interaction.user.id)
+        if not _is_ai_staff(member):
+            await interaction.followup.send(embed=_ai_error_embed("Only staff/owner can test the video notifier."), ephemeral=True)
+            return
+        channel = _find_new_videos_channel(interaction.guild)
+        if channel is None:
+            await interaction.followup.send(embed=_ai_error_embed("New Videos channel nahi mila. `NEW_VIDEO_CHANNEL_ID` env set karo."), ephemeral=True)
+            return
+        try:
+            video = None
+            for src in _yt_sources():
+                cid = await _resolve_yt_source(src)
+                if not cid:
+                    continue
+                videos = await _fetch_yt_feed(cid)
+                if videos:
+                    video = videos[0]
+                    break
+            if not video:
+                await interaction.followup.send(embed=_ai_error_embed("YouTube se latest video fetch nahi hua. Thodi der baad try karo."), ephemeral=True)
+                return
+            await _send_yt_notification(interaction.guild, channel, video)
+            embed = discord.Embed(
+                title="✅ Test Notification Sent",
+                description=f"**Latest video:** [{video.get('title')}]({video.get('url')})\n📍 Posted in {channel.mention}",
+                color=0x22C55E,
+            )
+            embed.set_footer(text="McxBot AI • Powered By RockSky1")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as e:
+            print(f"[!] /new-video failed: {e}", flush=True)
+            await interaction.followup.send(embed=_ai_error_embed(str(e)), ephemeral=True)
+
     @tree.command(name="ping", description="Check MCX BOT latency and live status")
     async def ping_command(interaction: discord.Interaction):
         latency = round((client.latency or 0) * 1000)
