@@ -24,6 +24,7 @@ import asyncio
 import datetime
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -1125,41 +1126,76 @@ async def _handle_boost(guild, member):
         print(f"[!] boost DM skipped for {member}: {e}", flush=True)
 
 
-_YT_CHANNEL_ID_CACHE: str = ""
+_YT_ID_CACHE: dict[str, str] = {}
+_YT_YTDLP_HANDLES = (
+    "https://www.youtube.com/@MCxSUPERx-1M",
+    "https://www.youtube.com/@mcxsuperx",
+)
+_YT_NORMAL_LINES = (
+    "🎬 @everyone **New Video Uploaded!** 🔥",
+    "▶️ @everyone **New Video Out Now!** 🎬",
+    "🚀 @everyone **Fresh Video Dropped!** 🔥",
+    "🎥 @everyone **Naya Video Uploaded!** ⚡",
+)
+_YT_HYPE_LINES = (
+    "😱 @everyone **THIS IS CRAZYYYY!** 🤯🔥 Naya video aa gaya!",
+    "🤯 @everyone **THIS IS INSANE!** 🔥 Dekho naya video!",
+    "🔔 @everyone **THIS IS CRAZYYYY!** 🎬 Full video out now!",
+    "💥 @everyone **THIS IS WILD!** 😱 Naya video uploaded!",
+    "🤩 @everyone **THIS IS SO GOOD!** 🚀 Naya video aa gaya!",
+)
 
 
-def _yt_channel_id() -> str:
-    return (os.environ.get("YOUTUBE_CHANNEL_ID") or _YT_CHANNEL_ID_CACHE or "").strip()
-
-
-async def _resolve_yt_channel_id() -> str:
-    global _YT_CHANNEL_ID_CACHE
+def _yt_sources() -> list[str]:
+    raw = (os.environ.get("YOUTUBE_CHANNELS") or "").strip()
+    if raw:
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    else:
+        items = list(_YT_YTDLP_HANDLES)
     env_id = (os.environ.get("YOUTUBE_CHANNEL_ID") or "").strip()
-    if env_id:
-        _YT_CHANNEL_ID_CACHE = env_id
-        return env_id
-    if _YT_CHANNEL_ID_CACHE:
-        return _YT_CHANNEL_ID_CACHE
+    if env_id and env_id not in items:
+        items.insert(0, env_id)
+    return items
+
+
+async def _resolve_yt_source(source: str) -> str:
+    """Resolve a channel ID / @handle / channel URL to a UC... channel ID."""
+    source = str(source or "").strip()
+    if not source:
+        return ""
+    if re.fullmatch(r"UC[a-zA-Z0-9_-]{20,}", source):
+        return source
+    if source in _YT_ID_CACHE:
+        return _YT_ID_CACHE[source]
+    url = source
+    if not url.startswith("http"):
+        handle = source if source.startswith("@") else "@" + source
+        url = f"https://www.youtube.com/{handle}"
+    url = url.split("?")[0].rstrip("/")
     try:
         import aiohttp
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
-            for url in (YOUTUBE_URL, YOUTUBE_VIDEOS):
+            for candidate in (url, url + "/videos"):
                 try:
-                    async with sess.get(url) as resp:
+                    async with sess.get(candidate) as resp:
                         html = await resp.text()
                     m = re.search(r'"channelId"\s*:\s*"(UC[a-zA-Z0-9_-]{20,})"', html)
                     if not m:
                         m = re.search(r'channel/(UC[a-zA-Z0-9_-]{20,})', html)
                     if m:
-                        _YT_CHANNEL_ID_CACHE = m.group(1)
-                        print(f"[+] YouTube channel ID resolved: {_YT_CHANNEL_ID_CACHE}", flush=True)
-                        return _YT_CHANNEL_ID_CACHE
+                        cid = m.group(1)
+                        _YT_ID_CACHE[source] = cid
+                        print(f"[+] YouTube channel resolved: {source} -> {cid}", flush=True)
+                        return cid
                 except Exception:
                     continue
     except Exception as e:
-        print(f"[!] YouTube channel ID resolve failed: {e}", flush=True)
+        print(f"[!] YouTube resolve failed for {source}: {e}", flush=True)
     return ""
 
 
@@ -1221,7 +1257,7 @@ def _find_new_videos_channel(guild):
     return None
 
 
-def _yt_notify_embed(video: dict) -> discord.Embed:
+def _yt_notify_embed(video: dict, hype: bool = False) -> discord.Embed:
     title = video.get("title") or "New video"
     vid = video.get("id")
     url = video.get("url") or f"https://www.youtube.com/watch?v={vid}"
@@ -1229,13 +1265,15 @@ def _yt_notify_embed(video: dict) -> discord.Embed:
     if len(desc) > 300:
         desc = desc[:300].rstrip() + "…"
     thumb = video.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
+    tag = "😱 **THIS IS CRAZYYYY!** 🤯" if hype else "🔥 **Naya video aa gaya hai!**"
     embed = discord.Embed(
         title=f"🎬 {title}",
         url=url,
         description=(
             (f"{desc}\n\n" if desc else "")
-            + f"🔥 **Naya video aa gaya hai!** Full video dekho aur channel subscribe karo 👇\n"
-            + f"▶️ {YOUTUBE_URL}"
+            + f"{tag}\n"
+            + f"▶️ Full video dekho aur channel subscribe karo 👇\n"
+            + f"🔗 {url}"
         )[:4000],
         color=0xFF0033,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
@@ -1257,11 +1295,13 @@ class _YTWatchView(discord.ui.View):
 
 
 async def _send_yt_notification(guild, channel, video):
-    embed = _yt_notify_embed(video)
+    hype = random.random() < 0.3
+    line = random.choice(_YT_HYPE_LINES if hype else _YT_NORMAL_LINES)
+    embed = _yt_notify_embed(video, hype=hype)
     url = video.get("url") or f"https://www.youtube.com/watch?v={video.get('id')}"
     me = guild.me
     can_everyone = bool(me and channel.permissions_for(me).mention_everyone)
-    content = "🎬 @everyone **New Video Uploaded!** 🔥" if can_everyone else "🎬 **New Video Uploaded!** 🔥"
+    content = line if can_everyone else line.replace("@everyone ", "").replace("@everyone", "")
     msg = await channel.send(
         content=content,
         embed=embed,
@@ -1276,48 +1316,63 @@ async def _send_yt_notification(guild, channel, video):
 
 
 async def _yt_video_notifier(client):
-    """Poll MCXSUPERX's YouTube RSS feed and post new videos with @everyone + Watch button."""
+    """Poll all MCXSUPERX YouTube channels and post new videos with @everyone + Watch button."""
     interval = max(60, int(os.environ.get("YOUTUBE_POLL_SECONDS", "300")))
     await client.wait_until_ready()
     await asyncio.sleep(8)
-    cid = await _resolve_yt_channel_id()
-    if not cid:
-        print("[!] YouTube notifier OFF: could not resolve channel ID (set YOUTUBE_CHANNEL_ID in env)", flush=True)
+    channels_to_watch: list[str] = []
+    for src in _yt_sources():
+        cid = await _resolve_yt_source(src)
+        if cid and cid not in channels_to_watch:
+            channels_to_watch.append(cid)
+    if not channels_to_watch:
+        print("[!] YouTube notifier OFF: could not resolve any channel ID (set YOUTUBE_CHANNELS in env)", flush=True)
         return
-    print(f"[+] YouTube video notifier: ON (every {interval}s, channel {cid})", flush=True)
+    print(f"[+] YouTube video notifier: ON (every {interval}s, channels: {', '.join(channels_to_watch)})", flush=True)
     while not client.is_closed():
         try:
             guild = client.get_guild(GUILD_ID)
             if guild is None:
                 await asyncio.sleep(interval)
                 continue
-            videos = await _fetch_yt_feed(cid)
-            if videos:
+            for cid in list(channels_to_watch):
+                try:
+                    videos = await _fetch_yt_feed(cid)
+                except Exception as e:
+                    print(f"[!] YT feed error for {cid}: {e}", flush=True)
+                    continue
+                if not videos:
+                    continue
                 state = STATE
-                last_id = str(state.get("yt_last_video_id") or "")
+                store = state.setdefault("yt_last_video_ids", {})
+                last_id = str(store.get(cid) or "")
+                # migrate single-channel key
+                if not last_id and cid == channels_to_watch[0]:
+                    last_id = str(state.get("yt_last_video_id") or "")
                 if not last_id:
-                    # First run: baseline latest video, don't spam old uploads
+                    store[cid] = videos[0]["id"]
                     state["yt_last_video_id"] = videos[0]["id"]
                     save_state(state)
-                    print(f"[YT] Baseline set to latest video: {videos[0]['id']}", flush=True)
-                else:
-                    new_videos = []
-                    for v in videos:
-                        if v["id"] == last_id:
-                            break
-                        new_videos.append(v)
-                    if new_videos:
-                        channel = _find_new_videos_channel(guild)
-                        if channel is None:
-                            print("[!] YouTube notifier: New Videos channel not found", flush=True)
-                        else:
-                            for v in reversed(new_videos[:3]):
-                                try:
-                                    await _send_yt_notification(guild, channel, v)
-                                except Exception as e:
-                                    print(f"[!] YT notify send failed: {e}", flush=True)
-                        state["yt_last_video_id"] = videos[0]["id"]
-                        save_state(state)
+                    print(f"[YT] Baseline set for {cid}: {videos[0]['id']}", flush=True)
+                    continue
+                new_videos = []
+                for v in videos:
+                    if v["id"] == last_id:
+                        break
+                    new_videos.append(v)
+                if new_videos:
+                    channel = _find_new_videos_channel(guild)
+                    if channel is None:
+                        print("[!] YouTube notifier: New Videos channel not found", flush=True)
+                    else:
+                        for v in reversed(new_videos[:3]):
+                            try:
+                                await _send_yt_notification(guild, channel, v)
+                            except Exception as e:
+                                print(f"[!] YT notify send failed: {e}", flush=True)
+                    store[cid] = videos[0]["id"]
+                    state["yt_last_video_id"] = videos[0]["id"]
+                    save_state(state)
         except Exception as e:
             print(f"[!] YouTube notifier error: {e}", flush=True)
         await asyncio.sleep(interval)
