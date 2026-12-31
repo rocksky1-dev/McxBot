@@ -793,6 +793,15 @@ async def _handle_boost(guild, member):
             await ch.send(content=f"🚀 {member.mention} ne server boost kiya! 🎉", embed=_boost_payload(guild, member))
         except Exception as e:
             print(f"[!] boost message failed: {e}", flush=True)
+    # DM the booster too
+    try:
+        await member.send(
+            content="🚀 **Thank you for boosting MCXSUPERX!** 🎉",
+            embed=_boost_payload(guild, member),
+        )
+        print(f"[+] Boost DM sent to {member}", flush=True)
+    except Exception as e:
+        print(f"[!] boost DM skipped for {member}: {e}", flush=True)
 
 
 def create_bot(privileged: bool):
@@ -921,6 +930,17 @@ def create_bot(privileged: bool):
                         await ch.send(content=content, embed=embed)
             except Exception as e:
                 print(f"[!] welcome message failed: {e}", flush=True)
+            # DM the new member too
+            try:
+                dm_embed, dm_file = _welcome_payload(member.guild, member)
+                dm_content = f"👋 **Welcome to MCXSUPERX, {member.name}!** 🎉"
+                if dm_file is not None:
+                    await member.send(content=dm_content, embed=dm_embed, file=dm_file)
+                else:
+                    await member.send(content=dm_content, embed=dm_embed)
+                print(f"[+] Welcome DM sent to {member}", flush=True)
+            except Exception as e:
+                print(f"[!] welcome DM skipped for {member}: {e}", flush=True)
             try:
                 await _update_member_count(_api, str(GUILD_ID))
             except Exception:
