@@ -984,27 +984,16 @@ def _asks_about_mcx(message: discord.Message, guild) -> bool:
     if not content:
         return False
     compact_c = ai_compact(content)
-    talked = any(
-        k in compact_c for k in (
-            "mcxkon", "mcxkaun", "mcxkya", "whoismcx", "mcxsuperxkon", "mcxsuperxkaun",
-            "mcxsuperxkya", "mcxsuperxwho", "mcxabout", "mcxintro",
-        )
+    explicit_keys = (
+        "mcxkon", "mcxkaun", "mcxkya", "whoismcx", "mcxkaunhai", "mcxkonhai",
+        "mcxsuperxkon", "mcxsuperxkaun", "mcxsuperxkya", "mcxsuperxwho",
+        "whoismcxsuperx", "mcxabout", "mcxintro", "mcxsuperxabout", "mcxsuperxintro",
     )
-    if talked:
+    if any(k in compact_c for k in explicit_keys):
         return True
-    if re.search(r"mcx\s*(kon|kaun|who|kya)", content):
+    if re.search(r"mcx(superx)?\s*(kon|kaun|who)\s*(hai|h|is)?", content):
         return True
-    mentions_mcx = any(_is_mcx_handle_actor(m) for m in (message.mentions or []))
-    if "mcxsuperx__90059" in content or "mcxsuperx90059" in compact_c:
-        mentions_mcx = True
-    if not mentions_mcx:
-        return False
-    stripped = re.sub(r"<@!?\d+>", " ", content).strip()
-    question = any(k in content for k in (
-        "kon", "kaun", "who", "kya", "details", "batao", "bata", "about", "intro",
-        "yt", "youtube", "channel", "link", "subscribe",
-    ))
-    return question or stripped in ("", "?", "!", "hi", "hello")
+    return False
 
 
 async def _handle_mcx_identity_question(message: discord.Message):
@@ -1359,10 +1348,6 @@ async def _send_yt_notification(guild, channel, video):
         view=_YTWatchView(url, emoji=btn_emoji),
         allowed_mentions=discord.AllowedMentions(everyone=can_everyone, roles=False, users=False),
     )
-    try:
-        await msg.pin(reason="New YouTube video notification")
-    except Exception:
-        pass
     print(f"[YT] Notified new video: {video.get('title')} ({video.get('id')})", flush=True)
 
 
