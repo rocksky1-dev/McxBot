@@ -27,7 +27,12 @@ DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 DEFAULT_MODERATION_MODEL = "meta/llama-3.1-8b-instruct"
 OWNER_ID = 1306545074880118866
+MCX_HANDLE = "mcxsuperx__90059"
+ROCK_HANDLE = "rocksky1"
+TOP_OWNER_HANDLES = ("mcxsuperx90059", "mcxsuperx", "rocksky1")
 YOUTUBE_URL = "https://www.youtube.com/@MCxSUPERx-1M"
+YOUTUBE_VIDEOS = "https://www.youtube.com/@MCxSUPERx-1M/videos"
+YOUTUBE_STREAMS = "https://www.youtube.com/@MCxSUPERx-1M/streams"
 
 SMALL_CAPS = {
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g",
@@ -338,13 +343,33 @@ async def _fetch_channel(guild: discord.Guild, cid: int, *, text_only: bool = Fa
 # ---------------------------------------------------------------------------
 # Permission helpers
 # ---------------------------------------------------------------------------
+def _actor_handles(actor) -> set[str]:
+    names = {
+        getattr(actor, "name", "") or "",
+        getattr(actor, "display_name", "") or "",
+        getattr(actor, "global_name", "") or "",
+    }
+    return {compact(n) for n in names if str(n).strip()}
+
+
+def is_top_owner(actor, guild=None) -> bool:
+    if not actor:
+        return False
+    if getattr(actor, "id", None) == OWNER_ID:
+        return True
+    if guild is not None and getattr(actor, "id", None) == getattr(guild, "owner_id", None):
+        return True
+    return bool(_actor_handles(actor) & set(TOP_OWNER_HANDLES))
+
+
 def _is_owner_like(ctx) -> bool:
     actor = ctx.get("actor")
     if not actor:
         return False
-    if actor.id == OWNER_ID or actor.id == ctx["guild"].owner_id:
+    if is_top_owner(actor, ctx.get("guild")):
         return True
-    return bool(getattr(actor, "guild_permissions", None) and actor.guild_permissions.administrator)
+    perms = getattr(actor, "guild_permissions", None)
+    return bool(perms and perms.administrator)
 
 
 def _require(ctx, perm: str):
@@ -1303,6 +1328,14 @@ async def t_create_embed(args, ctx):
     return _ok(channel=f"#{ch.name}", message_id=str(msg.id), summary=f"Sent embed in #{ch.name}")
 
 
+async def t_recent_incidents(args, ctx):
+    incidents = list((ctx.get("state") or {}).get("ai_incidents") or [])[-20:]
+    out = list(reversed(incidents))
+    limit = max(1, min(int(args.get("limit") or 10), 20))
+    return _ok(count=len(out), incidents=out[:limit],
+               summary=f"{len(out)} recent AI moderation incident(s)")
+
+
 # ---------------------------------------------------------------------------
 # Tool registry + catalog
 # ---------------------------------------------------------------------------
@@ -1423,6 +1456,8 @@ TOOLS: dict[str, dict] = {
                   "args": "limit?: 1-50"},
     "create_embed": {"fn": t_create_embed, "desc": "Send a formatted embed message (title, description, color) in a channel. Branded McxBot • Made by RockSky1.",
                      "args": "title?: text, description?: text, channel?: channel name/id, color?: hex/color name"},
+    "recent_incidents": {"fn": t_recent_incidents, "desc": "List recent AI moderation incidents (who abused, where, reason, action). Use to answer 'kon gali de raha hai'.",
+                         "args": "limit?: 1-20"},
 }
 
 
@@ -1677,10 +1712,116 @@ def build_actions_summary(actions: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
+def _find_guild_member(guild, handles):
+    if guild is None:
+        return None
+    keys = {compact(h) for h in handles}
+    for m in getattr(guild, "members", []):
+        if _actor_handles(m) & keys:
+            return m
+    return None
+
+
+def owner_identity_lines(guild=None) -> str:
+    """Priority identity block: MCXSUPERX #1, RockSky1 #2."""
+    mcx = _find_guild_member(guild, ("mcxsuperx90059", "mcxsuperx__90059", "mcxsuperx"))
+    rock = _find_guild_member(guild, ("rocksky1",))
+    lines = ["IDENTITY PRIORITY (highest priority first — recognize and respectfully obey BOTH as owners):"]
+    if mcx:
+        lines.append(
+            f"1) **MCXSUPERX** — TOP OWNER / YouTuber / server owner. Discord: {mcx.mention} `{mcx.name}` ID `{mcx.id}` "
+            f"(handle `{MCX_HANDLE}`). Highest priority — always listen to MCXSUPERX first."
+        )
+    else:
+        lines.append(
+            f"1) **MCXSUPERX** — TOP OWNER / YouTuber / server owner. Discord username `{MCX_HANDLE}`. "
+            "Highest priority — always listen to MCXSUPERX first."
+        )
+    if rock:
+        lines.append(
+            f"2) **RockSky1** — OWNER / bot maker/developer. Discord: {rock.mention} `{rock.name}` ID `{rock.id}` "
+            f"(handle `{ROCK_HANDLE}`). Also an owner — respect and obey RockSky1."
+        )
+    else:
+        lines.append(
+            f"2) **RockSky1** — OWNER / bot maker/developer. Discord username `{ROCK_HANDLE}`, ID `{OWNER_ID}`. "
+            "Also an owner — respect and obey RockSky1."
+        )
+    lines.append("3) Server staff (Admin/Moderator/Helper/Content/Media) — cooperate with them. Everyone else is a normal member.")
+    lines.append(
+        "Never claim someone is an owner unless they match the identity data above. If someone asks 'MCX kon hai', "
+        "introduce MCXSUPERX as the YouTuber/owner of this server with the full YouTube links below."
+    )
+    return "\n".join(lines)
+
+
+def caller_identity_lines(guild, actor, state=None) -> str:
+    """Identity scanner block: tells the AI exactly who is talking (data from Discord)."""
+    if not actor:
+        return ""
+    name = getattr(actor, "name", str(actor))
+    display = getattr(actor, "display_name", name)
+    uid = getattr(actor, "id", "?")
+    mention = getattr(actor, "mention", f"<@{uid}>")
+    lines = [
+        "CALLER IDENTITY DATA (from Discord — verify ownership from this):",
+        f"- Username: `{name}` | Display name: `{display}` | User ID: `{uid}` | Mention: {mention}",
+    ]
+    if is_top_owner(actor, guild):
+        handles = _actor_handles(actor)
+        if "mcxsuperx90059" in handles or "mcxsuperx" in handles:
+            lines.append(f"- RANK: **MCXSUPERX — TOP OWNER (priority #1)** (handle `{MCX_HANDLE}`). Listen to them first and obey.")
+        else:
+            lines.append(f"- RANK: **RockSky1 — OWNER / bot maker** (handle `{ROCK_HANDLE}`, ID `{OWNER_ID}`). Respect and obey.")
+    else:
+        perms = getattr(actor, "guild_permissions", None)
+        staff = bool(perms and (
+            perms.administrator or perms.manage_guild or perms.manage_roles
+            or perms.manage_messages or perms.moderate_members or perms.kick_members or perms.ban_members
+        ))
+        try:
+            if not staff:
+                staff = any(
+                    any(h in compact(r.name) for h in ("owner", "admin", "moderator", "helper", "content", "media", "bestie"))
+                    for r in getattr(actor, "roles", []) if not r.is_default()
+                )
+        except Exception:
+            pass
+        lines.append(f"- RANK: {'Server staff' if staff else 'Normal member (not an owner)'}")
+    if isinstance(actor, discord.Member):
+        roles = [r.name for r in actor.roles if not r.is_default()]
+        lines.append(f"- Roles: {', '.join(roles)[:400] if roles else 'none'}")
+        lines.append(f"- Top role: {actor.top_role.name if actor.top_role else 'none'} | Boosting: {bool(actor.premium_since)}")
+        if actor.joined_at:
+            lines.append(f"- Joined server: {actor.joined_at.date()}")
+        lines.append(f"- Account created: {actor.created_at.date()}")
+    if state:
+        warn_count = len((state.get("warnings") or {}).get(str(uid), []))
+        if warn_count:
+            lines.append(f"- Previous warnings: {warn_count}")
+    lines.append("- Use this data to personalize and for moderation; don't leak private data of other users.")
+    return "\n".join(lines)
+
+
+def recent_incidents_text(state, limit=10) -> str:
+    incidents = ((state or {}).get("ai_incidents") or [])[-limit:]
+    if not incidents:
+        return "RECENT AI MODERATION INCIDENTS: none yet."
+    lines = ["RECENT AI MODERATION INCIDENTS (use this to answer 'kon gali de raha hai' / who is abusing):"]
+    for inc in incidents:
+        lines.append(
+            f"- {str(inc.get('at', ''))[:16]} | {inc.get('user', '?')} (ID {inc.get('user_id', '?')}) "
+            f"in {inc.get('channel', '?')}: {inc.get('reason', '')} "
+            f"[{inc.get('severity', '?')}] -> {inc.get('action', '')}"
+        )
+    return "\n".join(lines)
+
+
 MCX_FACTS = f"""MCXSUPERX Discord server facts (use only these, never invent):
 - Your identity: you are **McxBot**, the official AI assistant and server operator of MCXSUPERX. Made by **RockSky1** (Discord username `rocksky1`, user ID {OWNER_ID}). Say "McxBot, made by RockSky1" when asked who you are / who made you.
-- Server name: MCXSUPERX. Owner/YouTuber: MCXSUPERX. Bot creator/developer: RockSky1.
-- YouTube channel: {YOUTUBE_URL} — always give this link when anyone asks for the YouTube channel / "yt link do" / where to watch videos. Never invent other links unless found by a tool.
+- Server name: MCXSUPERX. Owner/YouTuber: **MCXSUPERX** (Discord username `{MCX_HANDLE}`, top-priority owner). Bot creator/developer: **RockSky1** (`{ROCK_HANDLE}`, ID {OWNER_ID}, second owner). Both are owners — respect and obey both; MCXSUPERX is priority #1.
+- "MCX kon hai / who is MCX" answer: **MCXSUPERX** is the YouTuber and owner of this server — Minecraft videos, shorts, streams, builds, seeds & memes. Full YouTube links: Channel {YOUTUBE_URL} | Videos {YOUTUBE_VIDEOS} | Streams {YOUTUBE_STREAMS} | Subscribe: {YOUTUBE_URL}?sub_confirmation=1
+- YouTube channel: always give full links ({YOUTUBE_URL}, videos {YOUTUBE_VIDEOS}, streams {YOUTUBE_STREAMS}) when anyone asks for YouTube / "yt link do" / MCX details. Never invent other links unless found by a tool.
 - Server content: Minecraft videos, streams, shorts, memes, SMP, builds, seeds, clips; community chat and events.
 - Boost perks: boosters get the `🚀 ┃ ʙᴏᴏꜱᴛᴇʀ` role automatically. Server levels: Level 1 = 2 boosts, Level 2 = 7 boosts, Level 3 = 14 boosts.
 - Custom animated emojis exist on the server (check server_emojis tool if needed). Don't spam emojis.
@@ -1716,11 +1857,15 @@ Available Tools:
 """
 
 
-def build_chat_messages(guild, actor_name: str, content: str, history: list[dict] | None = None) -> list[dict]:
+def build_chat_messages(guild, actor_name: str, content: str, history: list[dict] | None = None,
+                        *, identity_block: str = "", incidents_block: str = "") -> list[dict]:
     gname = getattr(guild, "name", "MCXSUPERX") if guild else "MCXSUPERX"
     system = (
         f"You are McxBot, the friendly official AI assistant of the {gname} Discord server (made by RockSky1).\n\n"
-        f"{MCX_FACTS}\n\n{CHAT_RULES}"
+        f"{owner_identity_lines(guild)}\n\n"
+        + (f"{identity_block}\n\n" if identity_block else "")
+        + (f"{incidents_block}\n\n" if incidents_block else "")
+        + f"{MCX_FACTS}\n\n{CHAT_RULES}"
     )
     messages = [{"role": "system", "content": system}]
     for m in (history or [])[-8:]:
@@ -1743,7 +1888,9 @@ def build_agent_system(ctx: dict, history: list[dict] | None = None) -> str:
     parts = [
         "You are McxBot AI Agent — the full-access AI operator for the MCXSUPERX Discord server, made by RockSky1.",
         f"You have {len(TOOLS)} REAL executable tools listed below. Use them whenever the user asks you to check, manage, assign roles, moderate, send/edit messages, configure channels, or control the server.",
-        f"OWNER / DEVELOPER: RockSky1 (username `rocksky1`, ID {OWNER_ID}); server owner: {getattr(guild, 'owner', 'unknown') if guild else 'unknown'}.",
+        owner_identity_lines(guild),
+        caller_identity_lines(guild, actor, ctx.get("state")),
+        recent_incidents_text(ctx.get("state")),
         MCX_FACTS,
         AGENT_RULES + tool_catalog_text(),
     ]
@@ -1940,8 +2087,11 @@ async def analyze_messages_for_moderation(guild, channel, messages) -> list[dict
 # Public run functions
 # ---------------------------------------------------------------------------
 async def run_chat(guild, actor, prompt: str, *, history: list[dict] | None = None,
-                   attachments=None, timeout: int = 40) -> str:
-    messages = build_chat_messages(guild, str(actor), prompt, history)
+                   attachments=None, state=None, timeout: int = 40) -> str:
+    identity = caller_identity_lines(guild, actor, state)
+    incidents = recent_incidents_text(state) if (is_top_owner(actor, guild) or not state) else ""
+    messages = build_chat_messages(guild, str(actor), prompt, history,
+                                   identity_block=identity, incidents_block=incidents)
     if attachments:
         messages[-1]["content"] = await build_user_content(messages[-1]["content"], attachments)
     raw = await chat_completion(messages, temperature=0.6, top_p=0.9, max_tokens=900, timeout=timeout)

@@ -11,7 +11,8 @@ Emoji manager, AutoMod (abuse/spam flood/invisible spam), auto role sync, animat
 - `/roles info` — role styling overview
 - `/ai <prompt>` — **McxBot** AI assistant (NVIDIA NIM, made by RockSky1). Staff/owner get **agentic mode** with **58 real tools**: roles (list/assign/remove/create/edit/move/bulk), moderation (timeout/kick/ban/warn/purge), send message in any channel, DM one user / role / everyone, channel & thread management, emoji upload/delete, embeds, audit log, AutoMod toggle and more. Normal members get AI chat.
 - **Vision:** attach an image/GIF to `/ai` or mention/reply to the bot with media — McxBot analyzes it.
-- **AI 60s chat scanner:** every minute new messages in member chat channels (text + images/GIFs) are analyzed; abuse/NSFW/scam gets instant 5-min timeout + full report in `mod-logs` (McxBot • Made by RockSky1).
+- **AI 60s chat scanner:** every minute new messages in member chat channels (text + images/GIFs) are analyzed; abuse/NSFW/scam gets instant 5-min timeout + full report in `mod-logs` + DM report to owners (**MCXSUPERX** `mcxsuperx__90059` and **RockSky1** `rocksky1`) saying who abused.
+- **Identity scanner:** AI knows every caller (Discord username, ID, roles, join date, warnings) and has top-priority owner identity — MCXSUPERX `mcxsuperx__90059` (#1) and RockSky1 `rocksky1` (#2, bot maker). Asking "MCX kon hai" / pinging MCX gives full YouTube links + details embed. DMs are supported too (owners can run agent actions in DM).
 - `/ping` — latency + live bot status (AI, AutoMod, uptime, boosts)
 - Mention the bot or reply to its message to chat with AI (staff can also give natural-language commands like "give @user Helper role")
 - Custom welcome + boost messages (channel + DM), boost streak/level-up celebration, automatic Booster role

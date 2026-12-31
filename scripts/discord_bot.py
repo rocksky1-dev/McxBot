@@ -36,11 +36,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from discord_server_setup import DiscordAPI  # noqa: E402
 from mcx_ai import (  # noqa: E402
     AIError,
+    MCX_HANDLE,
     OWNER_ID as AI_OWNER_ID,
+    ROCK_HANDLE,
+    TOP_OWNER_HANDLES,
+    YOUTUBE_STREAMS,
+    YOUTUBE_URL,
+    YOUTUBE_VIDEOS,
     ai_configured,
     ai_model_name,
     analyze_messages_for_moderation,
     compact as ai_compact,
+    is_top_owner,
     run_agent,
     run_chat,
 )
@@ -727,11 +734,32 @@ _AI_STAFF_HINTS = ("owner", "admin", "moderator", "helper", "content", "media", 
 _AI_STARTED_AT = time.time()
 
 
+def _actor_handle_keys(actor) -> set[str]:
+    names = {
+        getattr(actor, "name", "") or "",
+        getattr(actor, "display_name", "") or "",
+        getattr(actor, "global_name", "") or "",
+    }
+    return {ai_compact(n) for n in names if str(n).strip()}
+
+
+def _is_top_owner_actor(actor, guild=None) -> bool:
+    if actor is None:
+        return False
+    if getattr(actor, "id", None) == AI_OWNER_ID:
+        return True
+    if guild is not None and getattr(actor, "id", None) == getattr(guild, "owner_id", None):
+        return True
+    return bool(_actor_handle_keys(actor) & {"mcxsuperx90059", "mcxsuperx", "rocksky1"})
+
+
 def _is_ai_staff(member) -> bool:
-    """Owner/Admin/Mod/Helper + RockSky1 can use agentic AI actions."""
+    """MCXSUPERX + RockSky1 (owners) and staff can use agentic AI actions."""
     if member is None:
         return False
     if getattr(member, "id", None) == AI_OWNER_ID:
+        return True
+    if _actor_handle_keys(member) & {"mcxsuperx90059", "mcxsuperx", "rocksky1"}:
         return True
     guild = getattr(member, "guild", None)
     if guild and member.id == guild.owner_id:
@@ -802,7 +830,7 @@ async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key
             hist.append({"role": "assistant", "content": reply[:1500]})
         return reply, actions, True
     hist = _AI_MEMORY[history_key] if history_key else deque(maxlen=8)
-    reply = await run_chat(guild, actor, prompt, history=list(hist), attachments=attachments)
+    reply = await run_chat(guild, actor, prompt, history=list(hist), attachments=attachments, state=STATE)
     hist.append({"role": "user", "content": prompt[:1500]})
     hist.append({"role": "assistant", "content": reply[:1500]})
     return reply, [], False
@@ -844,6 +872,135 @@ async def _handle_ai_mention(message: discord.Message, client):
         print(f"[!] AI mention reply failed: {e}", flush=True)
         try:
             await message.reply(embed=_ai_error_embed(str(e)), mention_author=False)
+        except Exception:
+            pass
+
+
+_MCX_ID_COOLDOWN: dict[int, float] = {}
+
+
+def _is_mcx_handle_actor(actor) -> bool:
+    return bool(_actor_handle_keys(actor) & {"mcxsuperx90059", "mcxsuperx"})
+
+
+def _owner_members(guild):
+    """Return unique owner Member objects: MCXSUPERX, RockSky1, server owner."""
+    found = {}
+    if guild is None:
+        return []
+    for m in guild.members:
+        if _is_top_owner_actor(m, guild):
+            found[m.id] = m
+    for mid in (AI_OWNER_ID, getattr(guild, "owner_id", None)):
+        if mid and mid not in found:
+            m = guild.get_member(mid)
+            if m:
+                found[m.id] = m
+    if guild.owner and guild.owner.id not in found:
+        found[guild.owner.id] = guild.owner
+    # MCXSUPERX first, RockSky1 second
+    def rank(m):
+        keys = _actor_handle_keys(m)
+        if keys & {"mcxsuperx90059", "mcxsuperx"}:
+            return 0
+        if keys & {"rocksky1"} or m.id == AI_OWNER_ID:
+            return 1
+        return 2
+    return sorted(found.values(), key=rank)
+
+
+def _mcx_identity_embed(guild) -> discord.Embed:
+    emojis = {e.name: f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in (guild.emojis if guild else [])}
+    E = lambda n, d: emojis.get(n, d)
+    embed = discord.Embed(
+        title=f"🎬 MCXSUPERX — WHO IS MCX? {E('a_arrived', '✨')}",
+        description=(
+            f"**MCXSUPERX** is the YouTuber and owner of this server {E('al_party', '🎉')}\n\n"
+            f"⛏️ **Content:** Minecraft videos, shorts, streams, builds, seeds & memes\n"
+            f"🖥️ **Discord:** `{MCX_HANDLE}` (server owner / top priority)\n"
+            f"🤖 **Bot:** McxBot — made by **RockSky1** (`{ROCK_HANDLE}`)\n\n"
+            f"▶️ **YouTube Channel:** {YOUTUBE_URL}\n"
+            f"🎬 **Videos:** {YOUTUBE_VIDEOS}\n"
+            f"🔴 **Streams:** {YOUTUBE_STREAMS}\n"
+            f"🔔 **Subscribe:** {YOUTUBE_URL}?sub_confirmation=1"
+        ),
+        color=0xE74C3C,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    if guild and guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.set_footer(text="McxBot • Made by RockSky1")
+    return embed
+
+
+def _asks_about_mcx(message: discord.Message, guild) -> bool:
+    content = (message.content or "").lower()
+    if not content:
+        return False
+    compact_c = ai_compact(content)
+    talked = any(
+        k in compact_c for k in (
+            "mcxkon", "mcxkaun", "mcxkya", "whoismcx", "mcxsuperxkon", "mcxsuperxkaun",
+            "mcxsuperxkya", "mcxsuperxwho", "mcxabout", "mcxintro",
+        )
+    )
+    if talked:
+        return True
+    if re.search(r"mcx\s*(kon|kaun|who|kya)", content):
+        return True
+    mentions_mcx = any(_is_mcx_handle_actor(m) for m in (message.mentions or []))
+    if "mcxsuperx__90059" in content or "mcxsuperx90059" in compact_c:
+        mentions_mcx = True
+    if not mentions_mcx:
+        return False
+    stripped = re.sub(r"<@!?\d+>", " ", content).strip()
+    question = any(k in content for k in (
+        "kon", "kaun", "who", "kya", "details", "batao", "bata", "about", "intro",
+        "yt", "youtube", "channel", "link", "subscribe",
+    ))
+    return question or stripped in ("", "?", "!", "hi", "hello")
+
+
+async def _handle_mcx_identity_question(message: discord.Message):
+    now = time.time()
+    if now - _MCX_ID_COOLDOWN.get(message.channel.id, 0) < 8.0:
+        return
+    _MCX_ID_COOLDOWN[message.channel.id] = now
+    try:
+        await message.reply(embed=_mcx_identity_embed(message.guild), mention_author=True)
+    except Exception as e:
+        print(f"[!] MCX identity reply failed: {e}", flush=True)
+
+
+async def _handle_ai_dm(message: discord.Message, client):
+    if not ai_configured():
+        return
+    now = time.time()
+    if now - _AI_COOLDOWN.get(message.author.id, 0) < 3.0:
+        return
+    _AI_COOLDOWN[message.author.id] = now
+    guild = client.get_guild(GUILD_ID)
+    actor = None
+    if guild:
+        actor = guild.get_member(message.author.id)
+    actor_obj = actor or message.author
+    prompt = (message.content or "").strip()
+    if not prompt and message.attachments:
+        prompt = "Analyze the attached file/image/GIF and explain what it is."
+    if not prompt:
+        prompt = "Hello! Briefly introduce yourself."
+    key = ("dm", message.author.id)
+    try:
+        async with message.channel.typing():
+            reply, actions, agent_mode = await _run_ai_for(
+                client, guild, None, actor_obj, prompt, history_key=key,
+                attachments=list(message.attachments) if message.attachments else None,
+            )
+        await message.reply(embed=_ai_result_embed(reply, actions, agent_mode))
+    except Exception as e:
+        print(f"[!] AI DM reply failed for {message.author}: {e}", flush=True)
+        try:
+            await message.reply(embed=_ai_error_embed(str(e)))
         except Exception:
             pass
 
@@ -1026,6 +1183,40 @@ async def _apply_ai_scan_verdict(client, guild, channel, messages, item):
             )
         except Exception as e:
             print(f"[!] AI modlog send failed: {e}", flush=True)
+    # persist incident for AI questions ("kon gali de raha hai")
+    try:
+        incidents = STATE.setdefault("ai_incidents", [])
+        incidents.append({
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "user_id": str(msg.author.id),
+            "user": str(msg.author),
+            "channel": f"#{channel.name}",
+            "channel_id": str(channel.id),
+            "message_id": str(msg.id),
+            "reason": reason,
+            "severity": sev,
+            "action": "; ".join(taken),
+            "content": (msg.content or "")[:300],
+            "link": msg.jump_url,
+        })
+        if len(incidents) > 50:
+            del incidents[:-50]
+        save_state(STATE)
+    except Exception as e:
+        print(f"[!] Could not save AI incident: {e}", flush=True)
+    # DM the owners (MCXSUPERX + RockSky1) about who abused
+    for owner in _owner_members(guild):
+        try:
+            await owner.send(
+                content=(
+                    f"🚨 **AI Auto-Mod Report — kon gali/violation kar raha hai:**\n"
+                    f"{msg.author.mention} (`{msg.author}` | `{msg.author.id}`) in {channel.mention}\n"
+                    f"**Reason:** {reason}"
+                ),
+                embed=embed,
+            )
+        except Exception:
+            pass
     print(f"[AI-MOD] {sev.upper()} {msg.author} in #{channel.name}: {reason} -> {'; '.join(taken)}", flush=True)
 
 
@@ -1202,9 +1393,15 @@ def create_bot(privileged: bool):
     if privileged:
         @client.event
         async def on_message(message: discord.Message):
-            if message.author.bot or not message.guild:
+            if message.author.bot:
+                return
+            if message.guild is None:
+                await _handle_ai_dm(message, client)
                 return
             if message.guild.id != GUILD_ID:
+                return
+            if _asks_about_mcx(message, message.guild):
+                await _handle_mcx_identity_question(message)
                 return
             if client.user and (client.user in message.mentions or _is_reply_to_bot(message, client)):
                 await _handle_ai_mention(message, client)
