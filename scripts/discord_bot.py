@@ -701,7 +701,7 @@ def _welcome_payload(guild, member):
         f"📜 **Rules:** {ch_mention(rules_ch)}\n"
         f"💬 **Chat:** {ch_mention(gen_ch)}  •  🎬 **New Videos:** {ch_mention(vids_ch)}\n"
         f"{link_ic} **Socials:** {ch_mention(socials_ch)}\n\n"
-        f"▶️ **YouTube:** https://youtube.com/@mcxsuperx"
+        f"▶️ **YouTube:** https://www.youtube.com/@MCxSUPERx-1M"
     )
     embed = discord.Embed(
         title=f"{fire} NEW MEMBER ARRIVED {arrived}",

@@ -338,7 +338,7 @@ READ_ONLY_DENY = [
     "SEND_VOICE_MESSAGES",
 ]
 
-YOUTUBE_URL = "https://youtube.com/@mcxsuperx"
+YOUTUBE_URL = "https://www.youtube.com/@MCxSUPERx-1M"
 CREDIT = "Made by RockSky1"
 
 # Animated custom emojis generated with Pillow (uploaded as guild emojis).
@@ -529,6 +529,9 @@ def build_starter_messages(E: dict) -> list:
     sleep = E.get("pepe_sleep", "")
     dib = E.get("mc_dab", "")
     dying = E.get("mc_dying", "")
+    arrived = E.get("a_arrived", "✨")
+    verified = E.get("a_verified", "✅")
+    link_ic = E.get("a_link", "🔗")
     party_line = f"{party} {gift} {trophy} {sparkles} {heart_rainbow} {icon} {laugh} {love} {cool} {party}"
 
     msgs = [
@@ -591,13 +594,14 @@ def build_starter_messages(E: dict) -> list:
             {
                 "embeds": [
                     {
-                        "title": f"🔗・FOLLOW MCXSUPERX ▶️▶️",
+                        "title": f"🔗・FOLLOW MCXSUPERX ▶️ {arrived}",
                         "description": (
                             f"▶️ **YouTube:** {YOUTUBE_URL}\n\n"
-                            f"🔔 Subscribe kar do dost! {heart} {laugh} {love}\n"
-                            f"{party_line}\n"
-                            f"{steve_cake} {steve_dance} {steve_spam} {dib} {dying} {ench} {notch} {dance} {boat} {sleep}\n\n"
-                            "*More social links coming soon...* ✨"
+                            f"{party} **Subscribe karo aur bell 🔔 dabao!** {sparkles} {heart_rainbow} {heart}\n"
+                            f"{steve_dance} {parrot_dance} {pepe_ench_dia} {notch_apple} {heart_rainbow} {arrived} {verified} {link_ic}\n"
+                            f"{steve_cake} {steve_spam} {axolotl} {bee} {pikachu} {frog} {puppy} {parrot}\n\n"
+                            f"{link_ic} **Naye videos, streams aur shorts sab yahin milenge!** {cool} {party}\n"
+                            "*More social links coming soon...* ⏳ {sparkles}".replace("{sparkles}", sparkles)
                         ),
                         "color": 0xE74C3C,
                         "fields": [
@@ -655,7 +659,7 @@ def update_bot_profile(api: DiscordAPI):
         "⛏️ SMP • Builds 🏗️ • Seeds 🌱 • Clips 📹\n"
         "🛡️ Moderation • AutoMod • Roles • Channels\n"
         "🎉 Keeping the server safe, fun & spam-free!\n\n"
-        "🔗 https://youtube.com/@mcxsuperx\n"
+        "🔗 https://www.youtube.com/@MCxSUPERx-1M\n"
         "💚 Made by RockSky1 ✨"
     )
     try:
