@@ -880,14 +880,36 @@ async def _handle_ai_mention(message: discord.Message, client):
     if client.user:
         prompt = prompt.replace(f"<@{client.user.id}>", "").replace(f"<@!{client.user.id}>", "")
     prompt = prompt.strip()
+    atts = list(message.attachments) if message.attachments else []
+    # Also pull attachments from the message being replied to (e.g. reply to an image with "@bot see this")
+    try:
+        ref = message.reference.resolved if message.reference else None
+        if ref is None and message.reference and getattr(message.reference, "message_id", None):
+            ref = await message.channel.fetch_message(message.reference.message_id)
+        if ref is not None and getattr(ref, "attachments", None):
+            atts += list(ref.attachments)
+            if not prompt:
+                ref_text = (getattr(ref, "content", "") or "").strip()
+                if ref_text:
+                    prompt = f"Analyze the attached media (replied message text: {ref_text[:500]})"
+    except Exception:
+        pass
+    # de-duplicate by url
+    seen_urls = set()
+    uniq_atts = []
+    for a in atts:
+        u = getattr(a, "url", None) or (a.get("url") if isinstance(a, dict) else None)
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            uniq_atts.append(a)
     if not prompt:
-        prompt = "Hello! Briefly introduce yourself and what you can do here."
+        prompt = "Analyze the attached image/GIF/file and describe what is in it." if uniq_atts else "Hello! Briefly introduce yourself and what you can do here."
     key = (message.channel.id, message.author.id)
     try:
         async with message.channel.typing():
             reply, actions, agent_mode = await _run_ai_for(
                 client, message.guild, message.channel, message.author, prompt,
-                history_key=key, attachments=list(message.attachments) if message.attachments else None,
+                history_key=key, attachments=uniq_atts if uniq_atts else None,
             )
         await message.reply(embed=_ai_result_embed(reply, actions, agent_mode), mention_author=False)
     except Exception as e:

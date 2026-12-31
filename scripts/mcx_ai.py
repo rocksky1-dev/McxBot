@@ -107,6 +107,9 @@ async def _chat_once(cfg, model, messages, temperature, top_p, max_tokens, timeo
         "top_p": top_p,
         "max_tokens": max(64, min(int(max_tokens or 1200), 8192)),
         "stream": False,
+        "chat_template_kwargs": {
+            "enable_thinking": (os.environ.get("NVIDIA_ENABLE_THINKING", "false").strip().lower() in ("1", "true", "yes"))
+        },
     }
     headers = {
         "Authorization": f"Bearer {cfg['key']}",
