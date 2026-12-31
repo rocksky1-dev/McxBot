@@ -124,6 +124,46 @@ async def _chat_once(cfg, model, messages, temperature, top_p, max_tokens, timeo
     return content
 
 
+def _has_image_parts(messages) -> bool:
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in ("image_url", "image") for p in c):
+            return True
+    return False
+
+
+def _strip_image_parts(messages) -> list[dict]:
+    """Replace image parts with a short text note so text-only fallback works."""
+    out = []
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            texts = []
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    texts.append(str(p.get("text") or ""))
+                elif isinstance(p, dict) and p.get("type") in ("image_url", "image"):
+                    texts.append("[image attached — vision temporarily unavailable]")
+            m = dict(m)
+            m["content"] = "\n".join(t for t in texts if t).strip() or "[image attached]"
+        out.append(m)
+    return out
+
+
+def _is_transient(err_msg: str) -> bool:
+    low = err_msg.lower()
+    return (
+        "(503)" in low or "(429)" in low or "(502)" in low or "(500)" in low
+        or "temporarily unavailable" in low or "content safety screening" in low
+        or "rate limit" in low or "timeout" in low
+    )
+
+
+def _is_safety_screen(err_msg: str) -> bool:
+    low = err_msg.lower()
+    return "content safety screening" in low or "safety" in low and "unavailable" in low
+
+
 async def chat_completion(messages, *, model=None, temperature=0.6, top_p=0.9,
                           max_tokens=1200, timeout=45, fallback_model=None):
     cfg = ai_config()
@@ -132,15 +172,35 @@ async def chat_completion(messages, *, model=None, temperature=0.6, top_p=0.9,
     if not cfg["key"]:
         raise AIError("NVIDIA_API_KEY is not configured")
     primary = model or cfg["model"]
-    try:
-        return await _chat_once(cfg, primary, messages, temperature, top_p, max_tokens, timeout)
-    except AIError as err:
-        msg = str(err)
-        model_issue = "404" in msg or "422" in msg or "model" in msg.lower()
-        fallback = fallback_model or cfg["model"]
-        if model_issue and fallback and fallback != primary:
-            return await _chat_once(cfg, fallback, messages, temperature, top_p, max_tokens, timeout)
-        raise
+    fallback = fallback_model or cfg["model"]
+    last_err = None
+    for attempt in range(3):
+        try:
+            return await _chat_once(cfg, primary, messages, temperature, top_p, max_tokens, timeout)
+        except AIError as err:
+            last_err = err
+            msg = str(err)
+            model_issue = "404" in msg or "422" in msg or "model" in msg.lower()
+            if model_issue and fallback and fallback != primary:
+                try:
+                    return await _chat_once(cfg, fallback, messages, temperature, top_p, max_tokens, timeout)
+                except AIError as err2:
+                    last_err = err2
+                    msg = str(err2)
+            if not _is_transient(msg):
+                raise last_err
+            if attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+    # Final attempt: transient safety/vision error on images -> retry text-only
+    if last_err and _has_image_parts(messages) and (
+        _is_safety_screen(str(last_err)) or _is_transient(str(last_err))
+    ):
+        try:
+            return await _chat_once(cfg, primary, _strip_image_parts(messages),
+                                    temperature, top_p, max_tokens, timeout)
+        except AIError:
+            pass
+    raise last_err
 
 
 # ---------------------------------------------------------------------------
@@ -1949,6 +2009,54 @@ def _is_video_info(info: dict) -> bool:
     return ct.startswith("video/") or fn.endswith((".mp4", ".mov", ".webm", ".mkv"))
 
 
+MAX_IMAGE_SIDE = 1024
+MAX_IMAGE_TARGET_BYTES = 900 * 1024
+
+
+def _prepare_image_bytes(data: bytes, filename: str = "") -> tuple[bytes, str]:
+    """Normalize/resize any image (PNG/JPG/GIF/WebP) into a small safe JPEG/PNG.
+
+    NVIDIA NIM's content-safety screener often returns 503 on huge or unusual
+    image payloads (especially multi-MB GIFs/WebP). Sending a normalized, resized
+    image fixes that.
+    """
+    try:
+        import io
+        from PIL import Image, ImageOps
+    except Exception:
+        return data, ""
+    try:
+        img = Image.open(io.BytesIO(data))
+        try:
+            img.seek(0)
+        except Exception:
+            pass
+        img = ImageOps.exif_transpose(img)
+        has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA" if has_alpha else "RGB")
+        w, h = img.size
+        if max(w, h) > MAX_IMAGE_SIDE:
+            scale = MAX_IMAGE_SIDE / float(max(w, h))
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+        out = io.BytesIO()
+        if has_alpha:
+            img.save(out, format="PNG", optimize=True)
+            mime = "image/png"
+        else:
+            img.convert("RGB").save(out, format="JPEG", quality=82, optimize=True)
+            mime = "image/jpeg"
+        result = out.getvalue()
+        if len(result) > MAX_IMAGE_TARGET_BYTES:
+            out = io.BytesIO()
+            img.convert("RGB").save(out, format="JPEG", quality=60, optimize=True)
+            result = out.getvalue()
+            mime = "image/jpeg"
+        return (result, mime) if result else (data, "")
+    except Exception:
+        return data, ""
+
+
 async def _image_part(url: str, content_type: str = "") -> dict | None:
     """Download an image and return an OpenAI-compatible image_url part (base64 data URI)."""
     if not url:
@@ -1963,7 +2071,17 @@ async def _image_part(url: str, content_type: str = "") -> dict | None:
                     raise ValueError(f"HTTP {resp.status}")
                 data = await resp.read()
         if len(data) > MAX_IMAGE_BYTES:
-            return None
+            # still try to process oversized image via Pillow
+            try:
+                import io
+                from PIL import Image
+                img = Image.open(io.BytesIO(data))
+                img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="JPEG", quality=75, optimize=True)
+                data = buf.getvalue()
+            except Exception:
+                return None
         mime = (content_type or "").split(";")[0].strip() or "image/png"
         if not mime.startswith("image/"):
             fn = url.split("?")[0].lower()
@@ -1975,6 +2093,11 @@ async def _image_part(url: str, content_type: str = "") -> dict | None:
                 mime = "image/webp"
             else:
                 mime = "image/png"
+        processed, new_mime = _prepare_image_bytes(data, url)
+        if processed:
+            data = processed
+            if new_mime:
+                mime = new_mime
         import base64
         b64 = base64.b64encode(data).decode("ascii")
         return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
@@ -2060,8 +2183,21 @@ async def analyze_messages_for_moderation(guild, channel, messages) -> list[dict
         raw = await chat_completion(messages_payload, temperature=0, top_p=0.1,
                                     max_tokens=800, timeout=55)
     except Exception as e:
-        print(f"[!] AI chat scan failed for #{getattr(channel, 'name', channel)}: {e}", flush=True)
-        return []
+        # If vision failed, still scan the text (with attachment filenames noted)
+        if image_parts:
+            try:
+                text_payload = [
+                    {"role": "system", "content": MOD_SCAN_SYSTEM},
+                    {"role": "user", "content": batch + "\n(Some image/GIF contents could not be loaded; judge from context/caption only if clearly abusive.)"},
+                ]
+                raw = await chat_completion(text_payload, temperature=0, top_p=0.1,
+                                            max_tokens=800, timeout=55)
+            except Exception as e2:
+                print(f"[!] AI chat scan failed for #{getattr(channel, 'name', channel)}: {e2}", flush=True)
+                return []
+        else:
+            print(f"[!] AI chat scan failed for #{getattr(channel, 'name', channel)}: {e}", flush=True)
+            return []
     txt = _strip_reasoning(raw)
     flagged = []
     start, end = txt.find("["), txt.rfind("]")

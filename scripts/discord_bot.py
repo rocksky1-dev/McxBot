@@ -802,8 +802,15 @@ def _ai_result_embed(reply: str, actions: list, agent_mode: bool) -> discord.Emb
 
 def _ai_error_embed(error: str) -> discord.Embed:
     msg = str(error or "Unknown error")
+    low = msg.lower()
     if "NVIDIA_API_KEY" in msg or "not configured" in msg:
         msg = "AI abhi configure nahi hai. Render environment me `NVIDIA_API_KEY` add karo, phir bot restart karo."
+    elif "content safety screening" in low or "safety" in low and "unavailable" in low:
+        msg = "AI ka media safety check abhi temporarily down hai. Thodi der baad try karo, ya bina image ke pucho."
+    elif "(503)" in low or "(502)" in low or "(429)" in low or "temporarily unavailable" in low:
+        msg = "AI service abhi thoda busy hai. Thodi der baad try karo."
+    elif "(401)" in low or "(403)" in low:
+        msg = "AI key invalid lag rahi hai. Render me `NVIDIA_API_KEY` check karo."
     emb = discord.Embed(
         title="⚠️ McxBot AI",
         description=msg[:1000],
