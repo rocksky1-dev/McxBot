@@ -186,25 +186,29 @@ async def chat_completion(messages, *, model=None, temperature=0.6, top_p=0.9,
     fallback = fallback_model or cfg["model"]
     has_images = _has_image_parts(messages)
     if has_images:
-        # Build an ordered vision model chain (primary first, then fallbacks).
-        chain = [primary]
-        for m in list(cfg.get("vision_models") or []) + list(DEFAULT_VISION_MODELS):
-            if m and m not in chain:
-                chain.append(m)
+        # The same primary model (nemotron-3.5-super-vl) handles chat + vision,
+        # exactly like NVIDIA's official sample: send the image as a direct URL.
         last_err = None
-        for idx, vm in enumerate(chain):
-            attempts = 2 if idx == 0 else 1
-            for attempt in range(attempts):
-                try:
-                    return await _chat_once(cfg, vm, messages, temperature, top_p, max_tokens, timeout)
-                except AIError as err:
-                    last_err = err
-                    msg = str(err)
-                    non_retry = "404" in msg or "422" in msg or "401" in msg or "403" in msg
-                    if non_retry:
-                        break
-                    if attempt + 1 < attempts:
-                        await asyncio.sleep(1.2)
+        attempts = [
+            (primary, messages),
+            (primary, await _upgrade_images_to_base64(messages)),
+        ]
+        for vm, msgs in attempts:
+            try:
+                return await _chat_once(cfg, vm, msgs, temperature, top_p, max_tokens, timeout)
+            except AIError as err:
+                last_err = err
+        # Emergency fallback chain only if primary fails both URL and base64.
+        chain = []
+        for m in list(cfg.get("vision_models") or []) + list(DEFAULT_VISION_MODELS):
+            if m and m != primary and m not in chain:
+                chain.append(m)
+        base64_messages = attempts[-1][1]
+        for vm in chain:
+            try:
+                return await _chat_once(cfg, vm, base64_messages, temperature, top_p, max_tokens, timeout)
+            except AIError as err:
+                last_err = err
         raise last_err
     last_err = None
     for attempt in range(3):
@@ -2126,8 +2130,8 @@ def _prepare_image_bytes(data: bytes, filename: str = "") -> tuple[bytes, str]:
         return data, ""
 
 
-async def _image_part(url: str, content_type: str = "") -> dict | None:
-    """Download an image and return an OpenAI-compatible image_url part (base64 data URI)."""
+async def _image_part_base64(url: str, content_type: str = "") -> dict | None:
+    """Download an image and return an OpenAI-compatible base64 image_url part."""
     if not url:
         return None
     try:
@@ -2171,8 +2175,44 @@ async def _image_part(url: str, content_type: str = "") -> dict | None:
         b64 = base64.b64encode(data).decode("ascii")
         return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
     except Exception:
-        # fall back to letting the model fetch the URL directly
         return {"type": "image_url", "image_url": {"url": url}}
+
+
+async def _image_part(url: str, content_type: str = "") -> dict | None:
+    """Return an OpenAI-compatible image_url part.
+
+    Uses the public Discord CDN URL directly first (exactly like NVIDIA's
+    official vision sample) — this is the most compatible path with Nemotron VL.
+    If the URL is not http(s), falls back to a normalized base64 data URI.
+    """
+    if not url:
+        return None
+    if str(url).startswith("http"):
+        return {"type": "image_url", "image_url": {"url": url}}
+    return await _image_part_base64(url, content_type)
+
+
+async def _upgrade_images_to_base64(messages):
+    """Convert http image_url parts to normalized base64 data URIs (retry fallback)."""
+    out = []
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            new_c = []
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    iu = p.get("image_url") or {}
+                    u = str(iu.get("url") or "")
+                    if u.startswith("http"):
+                        part = await _image_part_base64(u)
+                        if part:
+                            new_c.append(part)
+                            continue
+                new_c.append(p)
+            m = dict(m)
+            m["content"] = new_c
+        out.append(m)
+    return out
 
 
 async def build_user_content(text: str, attachments=None, *, max_images: int = 6):
