@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.env
+.skynox_automod_state.json

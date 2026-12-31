@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""
+MCXSUPERX Discord bot — emoji manager + automod + auto role sync.
+
+Slash commands (registered to the guild):
+  /emojis list                            -> show all custom emojis
+  /emojis add all|static|animated|allure  -> upload curated emoji packs
+  /automod on|off|status|reset            -> abuse monitor (default ON; 5m -> 10m -> 1 day)
+  /roles sync                             -> give Member role to everyone missing it
+  /roles info                             -> role styling overview
+
+Run:
+  DISCORD_BOT_TOKEN="..." python3 scripts/discord_bot.py
+
+Full AutoMod (abuse/spam auto-mute) needs these two privileged intents enabled at:
+  https://discord.com/developers/applications/1588077382986633358/bot
+  -> Privileged Gateway Intents -> Message Content Intent ON + Server Members Intent ON
+Without them the bot still runs in LIMITED mode (slash commands + REST role sync).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import os
+import re
+import sys
+import time
+from collections import defaultdict, deque
+
+import discord
+from discord import app_commands
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from discord_server_setup import DiscordAPI  # noqa: E402
+import discord_upload_emoji_packs as pack  # noqa: E402
+
+GUILD_ID = int(os.environ.get("DISCORD_GUILD_ID", "1588073372632350734"))
+TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+STATE_FILE = os.path.join(os.path.expanduser("~"), ".skynox_automod_state.json")
+
+MEMBER_ROLE_NAMES = ["⛏️ ┃ ᴍᴇᴍʙᴇʀ", "⛏️ Member"]
+MODLOG_CHANNEL_HINTS = ["ᴍᴏᴅ-ʟᴏɢꜱ", "mod-logs"]
+
+ABUSE_WORDS = [
+    "madarchod", "madrchod", "bhosdi", "bhosdike", "bhosda", "behenchod", "bhenchod",
+    "bsdk", "bkl", "chutiya", "chutiye", "chutya", "gandu", "gaandu", "gandwe",
+    "harami", "haramkhor", "haramzade", "kutta", "kutte", "kutti", "kuttya",
+    "randi", "randwa", "lund", "lauda", "lodu", "jhatu", "kamina", "kamine",
+    "saala", "sala", "bhadwa", "bhadwe", "terimaa", "teribaap", "maachod", "behcnod",
+    "fuck", "fucking", "fucker", "motherfucker", "bitch", "bitches", "asshole",
+    "bastard", "shit", "bullshit", "nigga", "nigger", "slut", "whore", "rape",
+    "rapist", "porn", "xxx", "nudes", "sex", "bc", "bhosd",
+]
+ABUSE_PATTERN = re.compile(
+    r"(?<![a-z])(" + "|".join(re.escape(w) for w in ABUSE_WORDS) + r")(?![a-z])"
+)
+LEET_MAP = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "@": "a", "$": "s", "!": "i", "|": "i", "+": "t",
+})
+
+MUTE_STEPS = [
+    (1, 5 * 60, "5 minutes"),
+    (2, 10 * 60, "10 minutes"),
+    (3, 24 * 60 * 60, "1 day"),
+]
+FLOOD_WINDOW = 6.0
+FLOOD_LIMIT = 7
+VIOLATION_RESET = 24 * 60 * 60
+
+LIMITED = False
+STATE = {}
+_message_times: dict[int, deque] = defaultdict(deque)
+
+
+def _api() -> DiscordAPI:
+    return DiscordAPI(TOKEN)
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data.setdefault("enabled", True)
+    data.setdefault("violations", {})
+    return data
+
+
+def save_state(state: dict) -> None:
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[!] state save failed: {e}", flush=True)
+
+
+def _find_channel(guild: discord.Guild, hints):
+    for ch in guild.text_channels:
+        lname = ch.name.lower()
+        for h in hints:
+            if h.lower() in lname:
+                return ch
+    return None
+
+
+def _member_role(guild: discord.Guild):
+    for r in guild.roles:
+        if r.name in MEMBER_ROLE_NAMES:
+            return r
+    for r in guild.roles:
+        if "ᴍᴇᴍʙᴇʀ" in r.name or r.name.lower().endswith("member"):
+            return r
+    return None
+
+
+def _is_staff(member: discord.Member) -> bool:
+    perms = member.guild_permissions
+    return perms.administrator or perms.manage_messages or member.id == member.guild.owner_id
+
+
+def _next_mute(count: int):
+    for threshold, seconds, label in MUTE_STEPS:
+        if count <= threshold:
+            return seconds, label
+    return MUTE_STEPS[-1][1], MUTE_STEPS[-1][2]
+
+
+async def _modlog(guild: discord.Guild, embed: discord.Embed):
+    ch = _find_channel(guild, MODLOG_CHANNEL_HINTS)
+    if ch:
+        try:
+            await ch.send(embed=embed)
+        except Exception:
+            pass
+
+
+async def _apply_violation(message: discord.Message, reason: str):
+    member = message.author
+    if not isinstance(member, discord.Member) or member.bot or _is_staff(member):
+        return None
+    now = time.time()
+    uid = str(member.id)
+    rec = STATE["violations"].get(uid, {"count": 0, "last": 0})
+    if now - rec.get("last", 0) > VIOLATION_RESET:
+        rec["count"] = 0
+    rec["count"] = int(rec.get("count", 0)) + 1
+    rec["last"] = now
+    STATE["violations"][uid] = rec
+    save_state(STATE)
+
+    seconds, label = _next_mute(rec["count"])
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+    try:
+        await member.timeout(until, reason=f"AutoMod: {reason} (violation #{rec['count']})")
+    except Exception as e:
+        print(f"[!] timeout failed for {member}: {e}", flush=True)
+        return None
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    embed = discord.Embed(
+        title="🔨 AutoMod Action",
+        description=f"{member.mention} was muted for **{label}**.",
+        color=0xE74C3C,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.add_field(name="Reason", value=reason, inline=True)
+    embed.add_field(name="Violation", value=f"#{rec['count']}", inline=True)
+    embed.add_field(name="Duration", value=label, inline=True)
+    embed.set_footer(text="MCXSUPERX AutoMod • Made by RockSky1")
+    await _modlog(message.guild, embed)
+
+    try:
+        note = await message.channel.send(
+            f"🔇 {member.mention} ko **{label}** ke liye mute kiya gaya — {reason}"
+        )
+        await asyncio.sleep(8)
+        try:
+            await note.delete()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return seconds, label, rec["count"]
+
+
+def rest_sync_member_roles() -> int:
+    """Role sync via REST (works even without Server Members intent)."""
+    api = _api()
+    roles = api.request("GET", f"/guilds/{GUILD_ID}/roles") or []
+    role = None
+    for r in roles:
+        if r["name"] in MEMBER_ROLE_NAMES:
+            role = r
+            break
+    if role is None:
+        for r in roles:
+            if "ᴍᴇᴍʙᴇʀ" in r["name"] or r["name"].lower().endswith("member"):
+                role = r
+                break
+    if role is None:
+        return -1
+    try:
+        members = api.request("GET", f"/guilds/{GUILD_ID}/members?limit=1000") or []
+    except Exception as e:
+        print(f"[!] Cannot list members without Server Members intent: {e}", flush=True)
+        return -2
+    added = 0
+    for m in members:
+        if (m.get("user") or {}).get("bot"):
+            continue
+        if role["id"] in (m.get("roles") or []):
+            continue
+        try:
+            api.request(
+                "PUT", f"/guilds/{GUILD_ID}/members/{m['user']['id']}/roles/{role['id']}"
+            )
+            added += 1
+            time.sleep(0.2)
+        except Exception as e:
+            print(f"[!] rest role sync failed: {e}", flush=True)
+    return added
+
+
+async def sync_member_roles(guild: discord.Guild) -> int:
+    role = _member_role(guild)
+    if not role:
+        return -1
+    added = 0
+    for member in guild.members:
+        if member.bot or role in member.roles:
+            continue
+        try:
+            await member.add_roles(role, reason="Auto Role Sync")
+            added += 1
+            await asyncio.sleep(0.25)
+        except Exception as e:
+            print(f"[!] role sync failed for {member}: {e}", flush=True)
+    return added
+
+
+# ---------------------------------------------------------------------------
+# Slash command groups
+# ---------------------------------------------------------------------------
+
+class EmojiGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="emojis", description="Server emoji pack manage karo")
+
+    @app_commands.command(name="list", description="Server ke saare custom emojis list karo")
+    async def list_emojis(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            emojis = await asyncio.to_thread(
+                _api().request, "GET", f"/guilds/{GUILD_ID}/emojis"
+            )
+        except Exception as e:
+            await interaction.followup.send(f"❌ Emojis fetch nahi ho paye: {e}", ephemeral=True)
+            return
+        emojis = emojis or []
+        animated = [e for e in emojis if e.get("animated")]
+        static = [e for e in emojis if not e.get("animated")]
+        if not emojis:
+            await interaction.followup.send(
+                "📭 Server mein abhi koi custom emoji nahi hai.\nUse karo: `/emojis add all`",
+                ephemeral=True,
+            )
+            return
+
+        def fmt(items):
+            return " ".join(f"<{'a' if e.get('animated') else ''}:{e['name']}:{e['id']}>" for e in items)
+
+        embed = discord.Embed(
+            title="🎨 MCXSUPERX Emoji Pack",
+            description=f"**Total:** {len(emojis)}/50 • **Animated:** {len(animated)} • **Static:** {len(static)}",
+            color=0x9B59B6,
+        )
+        chunks = [animated[i:i + 20] for i in range(0, len(animated), 20)]
+        for idx, ch in enumerate(chunks[:4]):
+            embed.add_field(
+                name=("✨ Animated" if idx == 0 else f"✨ Animated #{idx + 1}"),
+                value=fmt(ch),
+                inline=False,
+            )
+        if static:
+            names = " ".join(f"`{e['name']}`" for e in static)
+            if len(names) > 1024:
+                names = names[:1020] + "…"
+            embed.add_field(name="🖼️ Static", value=names, inline=False)
+        embed.set_footer(text="Made by RockSky1 • /emojis add all")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class AddGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="add", description="Emoji pack add karo (existing skip honge)")
+
+    async def _run_add(self, interaction: discord.Interaction, kinds, allure, label):
+        await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send(
+            f"⏳ **{label}** add ho rahe hain... (existing skip, rate limit aaye to wait karega)",
+            ephemeral=True,
+        )
+        try:
+            result = await asyncio.to_thread(
+                pack.upload_pack, _api(), str(GUILD_ID), kinds, allure,
+            )
+        except Exception as e:
+            await interaction.followup.send(f"❌ Upload fail: {e}", ephemeral=True)
+            return
+        up, sk, fail, total = result["uploaded"], result["skipped"], result["failed"], result["total"]
+        lines = [
+            f"✅ **{label}** complete!",
+            f"➕ Added: **{len(up)}** • ⏭️ Skipped: **{len(sk)}** • ❌ Failed: **{len(fail)}**",
+            f"📦 Server total: **{total}/50**",
+        ]
+        if up:
+            sample = " ".join(f"`{n}`" for n in up[:15])
+            lines.append(f"New: {sample}{' …' if len(up) > 15 else ''}")
+        if fail:
+            lines.append("Failed: " + ", ".join(f"`{n}`" for n in fail[:10]))
+        if total >= 50 and sk:
+            lines.append("ℹ️ 50 emoji limit full hai — pehle kuch emojis delete karo.")
+        text = "\n".join(lines)
+        try:
+            await interaction.edit_original_response(content=text)
+        except Exception:
+            await interaction.followup.send(text, ephemeral=True)
+
+    @app_commands.command(name="all", description="Saare emojis add karo (emojigg static + animated + Allure)")
+    async def add_all(self, interaction: discord.Interaction):
+        await self._run_add(interaction, ("animated", "static"), True, "Emoji pack (all)")
+
+    @app_commands.command(name="static", description="Sirf emojigg static emojis add karo")
+    async def add_static(self, interaction: discord.Interaction):
+        await self._run_add(interaction, ("static",), False, "Static emojis")
+
+    @app_commands.command(name="animated", description="Sirf emojigg animated emojis add karo")
+    async def add_animated(self, interaction: discord.Interaction):
+        await self._run_add(interaction, ("animated",), False, "Animated emojis")
+
+    @app_commands.command(name="allure", description="Sirf Allure pixel emojis add karo")
+    async def add_allure(self, interaction: discord.Interaction):
+        await self._run_add(interaction, (), True, "Allure emojis")
+
+
+class AutoModGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(
+            name="automod",
+            description="Abuse monitor on/off karo (default ON)",
+            default_permissions=discord.Permissions(manage_guild=True),
+        )
+
+    @app_commands.command(name="on", description="AutoMod ON karo (abuse/spam pe auto mute)")
+    async def automod_on(self, interaction: discord.Interaction):
+        STATE["enabled"] = True
+        save_state(STATE)
+        embed = discord.Embed(
+            title="🛡️ AutoMod — ON",
+            description=(
+                "Abuse/spam monitor active hai.\n\n"
+                "**Escalation:**\n"
+                "• 1st violation → 🔇 **5 minutes** mute\n"
+                "• 2nd violation → 🔇 **10 minutes** mute\n"
+                "• 3rd+ violation → 🔇 **1 day** mute\n"
+                "• 24h bina violation ke count reset ho jata hai\n\n"
+                "Spam/flood aur abusive words dono detect honge."
+            ),
+            color=0x2ECC71,
+        )
+        if LIMITED:
+            embed.add_field(
+                name="⚠️ Limited Mode",
+                value="Portal me Message Content + Server Members intent ON karke bot restart karo.",
+                inline=False,
+            )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="off", description="AutoMod OFF karo")
+    async def automod_off(self, interaction: discord.Interaction):
+        STATE["enabled"] = False
+        save_state(STATE)
+        await interaction.response.send_message(
+            "🛑 **AutoMod OFF** kar diya gaya. `/automod on` se wapas chalu karo.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="status", description="AutoMod status aur recent violations dekho")
+    async def automod_status(self, interaction: discord.Interaction):
+        enabled = STATE.get("enabled", True)
+        viols = STATE.get("violations", {})
+        active = [
+            (uid, rec) for uid, rec in viols.items()
+            if time.time() - rec.get("last", 0) <= VIOLATION_RESET
+        ]
+        embed = discord.Embed(
+            title="🛡️ AutoMod Status",
+            color=0x2ECC71 if enabled else 0x95A5A6,
+        )
+        embed.add_field(name="State", value="✅ ON" if enabled else "🛑 OFF", inline=True)
+        embed.add_field(name="Active Violations (24h)", value=str(len(active)), inline=True)
+        embed.add_field(name="Flood Limit", value=f"{FLOOD_LIMIT} msgs / {int(FLOOD_WINDOW)}s", inline=True)
+        embed.add_field(
+            name="Escalation",
+            value="1st → 5 min • 2nd → 10 min • 3rd+ → 1 day",
+            inline=False,
+        )
+        if active:
+            active.sort(key=lambda x: -x[1].get("count", 0))
+            embed.add_field(
+                name="Users with violations",
+                value="\n".join(f"<@{uid}> — {rec['count']} violation(s)" for uid, rec in active[:8]),
+                inline=False,
+            )
+        if LIMITED:
+            embed.add_field(
+                name="🔎 Monitoring (REST Polling Mode)",
+                value=("✅ Abuse + spam + invisible-spam monitoring active (3s poll).\n"
+                       "⚠️ On-join auto-role ke liye Developer Portal me **Server Members Intent** ON karke restart karo."),
+                inline=False,
+            )
+        else:
+            embed.add_field(name="Monitoring", value="✅ Message content + member events active", inline=False)
+        embed.set_footer(text="MCXSUPERX AutoMod • Made by RockSky1")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="reset", description="Ek user ke violations reset karo")
+    @app_commands.describe(user="Jis user ke violations reset karne hain")
+    async def automod_reset(self, interaction: discord.Interaction, user: discord.User):
+        STATE["violations"].pop(str(user.id), None)
+        save_state(STATE)
+        await interaction.response.send_message(
+            f"✅ {user.mention} ke violations reset ho gaye.", ephemeral=True
+        )
+
+
+class RolesGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="roles", description="Role styling aur auto role sync")
+
+    @app_commands.command(name="sync", description="Member role sabhi users ko do (missing members)")
+    @app_commands.default_permissions(manage_roles=True)
+    async def sync(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild.id != GUILD_ID:
+            await interaction.followup.send("❌ Ye command sirf MCXSUPERX server me chalegi.", ephemeral=True)
+            return
+        if LIMITED:
+            await interaction.followup.send(
+                "⚠️ Server Members intent OFF hai isliye member list nahi mil rahi.\n"
+                "Developer Portal me **Server Members Intent** ON karke bot restart karo, phir `/roles sync` chalao.",
+                ephemeral=True,
+            )
+            return
+        added = await sync_member_roles(guild)
+        if added < 0:
+            await interaction.followup.send("❌ Member role nahi mila (rename/delete ho gaya?).", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"✅ Auto Role Sync complete — **{added}** members ko Member role diya.\n"
+            "New joiners ko automatically Member role milega.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="info", description="Server roles ki styling dekho")
+    async def info(self, interaction: discord.Interaction):
+        roles = [r for r in interaction.guild.roles if r.name != "@everyone"]
+        roles.sort(key=lambda r: r.position, reverse=True)
+        lines = [f"✦ **{r.name}** — `{r.position}`" for r in roles[:20]]
+        embed = discord.Embed(
+            title="🎭 MCXSUPERX Roles",
+            description="\n".join(lines) or "Koi role nahi",
+            color=0x9B59B6,
+        )
+        embed.set_footer(text="Styled with small-caps + icons • Made by RockSky1")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# Bot factory
+# ---------------------------------------------------------------------------
+
+INVISIBLE_CHARS = "\u3164\u2800\u200b\u200c\u200d\ufeff\u2060\u00a0 \n\t\r"
+
+
+def _is_invisible_spam(content: str) -> bool:
+    if not content:
+        return False
+    return content.strip(INVISIBLE_CHARS) == ""
+
+
+def _rest_next_mute(count: int):
+    return _next_mute(count)
+
+
+def rest_apply_violation(api: DiscordAPI, guild_id: str, channel_id: str, message_id: str,
+                         user_id: str, reason: str):
+    now = time.time()
+    uid = str(user_id)
+    rec = STATE["violations"].get(uid, {"count": 0, "last": 0})
+    if now - rec.get("last", 0) > VIOLATION_RESET:
+        rec["count"] = 0
+    rec["count"] = int(rec.get("count", 0)) + 1
+    rec["last"] = now
+    STATE["violations"][uid] = rec
+    save_state(STATE)
+    seconds, label = _rest_next_mute(rec["count"])
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+    try:
+        api.request("PATCH", f"/guilds/{guild_id}/members/{user_id}", {
+            "communication_disabled_until": until.isoformat(),
+        })
+    except Exception as e:
+        print(f"[!] REST timeout failed for {user_id}: {e}", flush=True)
+        return None
+    try:
+        api.request("DELETE", f"/channels/{channel_id}/messages/{message_id}")
+    except Exception:
+        pass
+    # post mod-log embed
+    try:
+        chans = api.request("GET", f"/guilds/{guild_id}/channels") or []
+        modlog = None
+        for c in chans:
+            lname = c["name"].lower()
+            if c.get("type") == 0 and ("ᴍᴏᴅ-ʟᴏɢꜱ" in lname or "mod-logs" in lname):
+                modlog = c["id"]
+                break
+        if modlog:
+            api.request("POST", f"/channels/{modlog}/messages", {
+                "embeds": [{
+                    "title": "🔨 AutoMod Action",
+                    "description": f"<@{user_id}> was muted for **{label}**.",
+                    "color": 0xE74C3C,
+                    "fields": [
+                        {"name": "Reason", "value": reason[:1000], "inline": True},
+                        {"name": "Violation", "value": f"#{rec['count']}", "inline": True},
+                        {"name": "Duration", "value": label, "inline": True},
+                    ],
+                    "footer": {"text": "MCXSUPERX AutoMod • Made by RockSky1"},
+                }]
+            })
+    except Exception as e:
+        print(f"[!] modlog post failed: {e}", flush=True)
+    print(f"[mod] {user_id} muted {label} ({reason}) viol#{rec['count']}", flush=True)
+    return seconds, label, rec["count"]
+
+
+class RestAutoModPoller:
+    """Polls channel messages over REST, so AutoMod works even without privileged intents."""
+
+    def __init__(self):
+        self.last_ids: dict[str, str] = {}
+        self.primed = False
+        self.user_times: dict[str, deque] = defaultdict(deque)
+
+    async def init(self, api: DiscordAPI, guild_id: str):
+        try:
+            chans = await asyncio.to_thread(api.request, "GET", f"/guilds/{guild_id}/channels") or []
+        except Exception as e:
+            print(f"[!] poller init channels failed: {e}", flush=True)
+            return
+        for c in chans:
+            if c.get("type") != 0:
+                continue
+            try:
+                ms = await asyncio.to_thread(
+                    api.request, "GET", f"/channels/{c['id']}/messages?limit=1"
+                ) or []
+                if ms:
+                    self.last_ids[c["id"]] = ms[0]["id"]
+                else:
+                    self.last_ids[c["id"]] = "0"
+            except Exception:
+                pass
+        self.primed = True
+        print(f"[+] REST AutoMod poller ready on {len(self.last_ids)} text channels", flush=True)
+
+    async def poll_once(self, api: DiscordAPI, guild_id: str):
+        if not self.primed or not STATE.get("enabled", True):
+            return
+        for cid, last in list(self.last_ids.items()):
+            try:
+                ms = await asyncio.to_thread(
+                    api.request, "GET", f"/channels/{cid}/messages?after={last}&limit=50"
+                ) or []
+            except Exception:
+                continue
+            if not ms:
+                continue
+            ms.sort(key=lambda m: int(m["id"]))
+            self.last_ids[cid] = ms[-1]["id"]
+            for m in ms:
+                author = m.get("author") or {}
+                if author.get("bot") or author.get("system"):
+                    continue
+                uid = author.get("id")
+                content = m.get("content") or ""
+                if m.get("webhook_id"):
+                    continue
+                # staff exemption (best effort: check member roles via cache-less REST is costly; check guild perms)
+                reason = None
+                if _is_invisible_spam(content):
+                    reason = "Invisible / blank spam"
+                else:
+                    now = time.time()
+                    dq = self.user_times[uid]
+                    dq.append(now)
+                    while dq and now - dq[0] > FLOOD_WINDOW:
+                        dq.popleft()
+                    if len(dq) >= FLOOD_LIMIT:
+                        dq.clear()
+                        reason = "Spam / flood (बहुत जल्दी messages)"
+                    else:
+                        lc = content.lower().translate(LEET_MAP)
+                        norm = re.sub(r"(.)\1{2,}", r"\1", lc)
+                        mm = ABUSE_PATTERN.search(lc) or ABUSE_PATTERN.search(norm)
+                        if mm:
+                            reason = f"Abusive language (`{mm.group(0)}`)"
+                if reason:
+                    await asyncio.to_thread(
+                        rest_apply_violation, api, guild_id, cid, m["id"], uid, reason
+                    )
+
+    async def run(self, get_api, guild_id: str):
+        while True:
+            try:
+                api = get_api()
+                if not self.primed:
+                    await self.init(api, guild_id)
+                else:
+                    await self.poll_once(api, guild_id)
+            except Exception as e:
+                print(f"[!] poller error: {e}", flush=True)
+            await asyncio.sleep(3)
+
+
+MEMBER_COUNT_HINTS = ["ᴍᴇᴍʙᴇʀꜱ:", "ᴍᴇᴍʙᴇʀꜱ", "member-count", "ᴍᴇᴍʙᴇʀ-ᴄᴏᴜɴᴛ"]
+
+
+async def _update_member_count(get_api, guild_id: str):
+    api = get_api()
+    try:
+        g = await asyncio.to_thread(api.request, "GET", f"/guilds/{guild_id}?with_counts=true")
+        count = g.get("approximate_member_count") or 0
+        chans = await asyncio.to_thread(api.request, "GET", f"/guilds/{guild_id}/channels") or []
+        for c in chans:
+            if c.get("type") == 2 and any(h in c["name"] for h in MEMBER_COUNT_HINTS):
+                new_name = f"📊・ᴍᴇᴍʙᴇʀꜱ: {count}"
+                if c["name"] != new_name:
+                    await asyncio.to_thread(api.request, "PATCH", f"/channels/{c['id']}", {"name": new_name})
+                break
+    except Exception as e:
+        print(f"[!] member count update failed: {e}", flush=True)
+
+
+async def _member_count_loop(get_api, guild_id: str):
+    while True:
+        await _update_member_count(get_api, guild_id)
+        await asyncio.sleep(45)
+
+
+def _welcome_payload(guild, member):
+    """MineBots-style welcome message + dynamic animated card."""
+    import io
+    emojis = {e.name: f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in (guild.emojis if guild else [])}
+    E = lambda n, d: emojis.get(n, d)
+    icon = E("mc_icon", "⛏️")
+    party = E("al_party", "🎉")
+    spark = E("al_sparkles", "✨")
+    arrived = E("a_arrived", "✨")
+    verified = E("a_verified", "✅")
+    member_ic = E("a_member", "👤")
+    link_ic = E("a_link", "🔗")
+
+    rules_ch = discord.utils.get(guild.channels, name=lambda n: n and "ʀᴜʟᴇꜱ" in n)
+    gen_ch = discord.utils.get(guild.channels, name=lambda n: n and "ɢᴇɴᴇʀᴀʟ" in n)
+    vids_ch = discord.utils.get(guild.channels, name=lambda n: n and "ɴᴇᴡ-ᴠɪᴅᴇᴏꜱ" in n)
+    socials_ch = discord.utils.get(guild.channels, name=lambda n: n and "ꜱᴏᴄɪᴀʟꜱ" in n)
+    count = guild.member_count or 0
+
+    lines = [
+        f"🎉 **Hey {member.mention} {icon}**, welcome to **MCXSUPERX**! {party}{spark}",
+        "",
+        f"{member_ic} **Member:** `{member.name}`",
+        f"🏅 **Member #:** `{count}`",
+        f"{verified} **Auto-Role:** `⛏️ Member` assigned automatically",
+        "",
+        f"📜 Rules padho → {rules_ch.mention if rules_ch else '#'}",
+        f"💬 Chat shuru karo → {gen_ch.mention if gen_ch else '#'}",
+        f"🎬 Naye videos → {vids_ch.mention if vids_ch else '#'}",
+        f"🔗 Socials → {socials_ch.mention if socials_ch else '#'}",
+        "",
+        "▶️ YouTube: https://youtube.com/@mcxsuperx",
+    ]
+    embed = discord.Embed(
+        title="🔥 NEW MEMBER ARRIVED ✨",
+        description="\n".join(lines),
+        color=0x3B82F6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text="MCXSUPERX • Made by RockSky1 ✨", icon_url=guild.icon.url if guild.icon else None)
+    file = None
+    try:
+        from welcome_assets import make_welcome_card
+        card = make_welcome_card(member.name, count)
+        file = discord.File(io.BytesIO(card.getvalue()), filename="welcome.gif")
+        embed.set_image(url="attachment://welcome.gif")
+    except Exception as e:
+        print(f"[!] welcome card generation failed: {e}", flush=True)
+    return embed, file
+
+
+def create_bot(privileged: bool):
+    global LIMITED
+    LIMITED = not privileged
+    intents = discord.Intents.default()
+    if privileged:
+        intents.message_content = True
+        intents.members = True
+    client = discord.Client(intents=intents)
+    tree = app_commands.CommandTree(client)
+
+    emoji_group = EmojiGroup()
+    emoji_group.add_command(AddGroup())
+    tree.add_command(emoji_group)
+    tree.add_command(AutoModGroup())
+    tree.add_command(RolesGroup())
+
+    @client.event
+    async def on_ready():
+        guild_obj = discord.Object(id=GUILD_ID)
+        try:
+            tree.copy_global_to(guild=guild_obj)
+            synced = await tree.sync(guild=guild_obj)
+            print(f"[+] Logged in as {client.user} | synced {len(synced)} top-level command(s)", flush=True)
+        except Exception as e:
+            print(f"[!] Command sync failed: {e}", flush=True)
+        try:
+            await client.change_presence(
+                activity=discord.Activity(
+                    type=discord.ActivityType.watching,
+                    name="over MCXSUPERX • /automod • /emojis",
+                ),
+                status=discord.Status.online,
+            )
+        except Exception:
+            pass
+        await _startup_sync(client)
+
+    async def _startup_sync(client):
+        if LIMITED:
+            print("[!] LIMITED MODE: privileged intents OFF -> using REST message polling AutoMod.", flush=True)
+            print("    (Auto role sync on join still needs Server Members intent in Developer Portal.)", flush=True)
+            poller = RestAutoModPoller()
+            client._automod_poller = poller
+            asyncio.create_task(poller.run(_api, GUILD_ID))
+            asyncio.create_task(_member_count_loop(_api, GUILD_ID))
+            print("[+] AutoMod: ON (REST polling mode, 3s interval)", flush=True)
+            print("[+] Member count updater: ON (45s interval)", flush=True)
+        else:
+            g = client.get_guild(GUILD_ID)
+            if g:
+                try:
+                    added = await sync_member_roles(g)
+                    print(f"[+] Auto Role Sync on startup: added Member role to {added} members", flush=True)
+                except Exception as e:
+                    print(f"[!] startup role sync failed: {e}", flush=True)
+            asyncio.create_task(_member_count_loop(_api, GUILD_ID))
+            print(f"[+] AutoMod: {'ON' if STATE.get('enabled', True) else 'OFF'} (default ON, full monitoring active)", flush=True)
+            print("[+] Member count updater: ON", flush=True)
+
+    async def _limited_role_sync_loop():
+        while LIMITED:
+            await asyncio.sleep(300)
+            try:
+                added = await asyncio.to_thread(rest_sync_member_roles)
+                if added > 0:
+                    print(f"[+] Periodic role sync: added Member role to {added} members", flush=True)
+            except Exception as e:
+                print(f"[!] periodic role sync error: {e}", flush=True)
+
+    if privileged:
+        @client.event
+        async def on_message(message: discord.Message):
+            if message.author.bot or not message.guild:
+                return
+            if message.guild.id != GUILD_ID:
+                return
+            if not STATE.get("enabled", True):
+                return
+            now = time.time()
+            dq = _message_times[message.author.id]
+            dq.append(now)
+            while dq and now - dq[0] > FLOOD_WINDOW:
+                dq.popleft()
+            if len(dq) >= FLOOD_LIMIT:
+                dq.clear()
+                await _apply_violation(message, "Spam / flood (बहुत जल्दी messages)")
+                return
+            content = (message.content or "").lower().translate(LEET_MAP)
+            norm = re.sub(r"(.)\1{2,}", r"\1", content)
+            m = ABUSE_PATTERN.search(content) or ABUSE_PATTERN.search(norm)
+            if m:
+                await _apply_violation(message, f"Abusive language (`{m.group(0)}`)")
+
+        @client.event
+        async def on_member_join(member: discord.Member):
+            if member.guild.id != GUILD_ID:
+                return
+            if member.bot:
+                return
+            role = _member_role(member.guild)
+            if role and role not in member.roles:
+                try:
+                    await member.add_roles(role, reason="Auto Role Sync: Member")
+                except Exception as e:
+                    print(f"[!] auto-role failed for {member}: {e}", flush=True)
+            # rich MineBots-style welcome message
+            try:
+                ch = _find_channel(member.guild, ["ᴡᴇʟᴄᴏᴍᴇ", "welcome", "👋"])
+                if ch:
+                    embed, file = _welcome_payload(member.guild, member)
+                    content = f"✨ Welcome {member.mention} 🎉!"
+                    if file is not None:
+                        await ch.send(content=content, embed=embed, file=file)
+                    else:
+                        await ch.send(content=content, embed=embed)
+            except Exception as e:
+                print(f"[!] welcome message failed: {e}", flush=True)
+            try:
+                await _update_member_count(_api, str(GUILD_ID))
+            except Exception:
+                pass
+
+    return client
+
+
+def _privileged_intents_enabled() -> bool:
+    try:
+        app = _api().request("GET", "/applications/@me")
+        flags = int(app.get("flags", 0))
+        return bool(flags & (1 << 14)) and bool(flags & (1 << 18))
+    except Exception as e:
+        print(f"[!] Could not check application flags: {e}", flush=True)
+        return False
+
+
+def main():
+    global STATE
+    if not TOKEN:
+        print("ERROR: DISCORD_BOT_TOKEN env required", file=sys.stderr)
+        sys.exit(1)
+    STATE = load_state()
+    privileged = _privileged_intents_enabled()
+    if not privileged:
+        print(
+            "[!] Privileged intents are OFF in Developer Portal -> starting LIMITED mode.\n"
+            "    Enable BOTH toggles here, then restart the bot:\n"
+            "    https://discord.com/developers/applications/1588077382986633358/bot\n"
+            "    -> Privileged Gateway Intents -> Message Content Intent ON\n"
+            "                                  -> Server Members Intent ON -> Save",
+            flush=True,
+        )
+    bot = create_bot(privileged)
+    bot.run(TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()
