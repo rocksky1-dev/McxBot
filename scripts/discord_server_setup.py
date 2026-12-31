@@ -594,22 +594,19 @@ def build_starter_messages(E: dict) -> list:
             {
                 "embeds": [
                     {
-                        "title": f"🔗・FOLLOW MCXSUPERX ▶️ {arrived}",
+                        "title": f"🔗 Follow MCXSUPERX {arrived}",
                         "description": (
                             f"▶️ **YouTube:** {YOUTUBE_URL}\n\n"
-                            f"{party} **Subscribe karo aur bell 🔔 dabao!** {sparkles} {heart_rainbow} {heart}\n"
-                            f"{steve_dance} {parrot_dance} {pepe_ench_dia} {notch_apple} {heart_rainbow} {arrived} {verified} {link_ic}\n"
-                            f"{steve_cake} {steve_spam} {axolotl} {bee} {pikachu} {frog} {puppy} {parrot}\n\n"
-                            f"{link_ic} **Naye videos, streams aur shorts sab yahin milenge!** {cool} {party}\n"
-                            "*More social links coming soon...* ⏳ {sparkles}".replace("{sparkles}", sparkles)
+                            f"Naye videos, streams aur shorts ke liye subscribe karo! 🔔 {link_ic}\n\n"
+                            "*More socials coming soon.*"
                         ),
                         "color": 0xE74C3C,
                         "fields": [
-                            {"name": "▶️ YouTube", "value": f"[MCXSUPERX]({YOUTUBE_URL}) — subscribe & hit the bell 🔔", "inline": False},
-                            {"name": "📸 Instagram", "value": "Coming soon... ⏳", "inline": True},
-                            {"name": "🐦 Twitter / X", "value": "Coming soon... ⏳", "inline": True},
+                            {"name": "▶️ YouTube", "value": f"[MCXSUPERX]({YOUTUBE_URL})", "inline": False},
+                            {"name": "📸 Instagram", "value": "Coming soon", "inline": True},
+                            {"name": "🐦 Twitter / X", "value": "Coming soon", "inline": True},
                         ],
-                        "footer": {"text": f"{CREDIT} • ⛏️ Minecraft Content Creator"},
+                        "footer": {"text": CREDIT},
                     }
                 ]
             },

@@ -670,47 +670,36 @@ async def _member_count_loop(get_api, guild_id: str):
 
 
 def _welcome_payload(guild, member):
-    """MineBots-style welcome message + dynamic animated card."""
+    """Clean MineBots-style welcome message + dynamic animated card."""
     import io
     emojis = {e.name: f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in (guild.emojis if guild else [])}
     E = lambda n, d: emojis.get(n, d)
-    icon = E("mc_icon", "⛏️")
-    party = E("al_party", "🎉")
-    spark = E("al_sparkles", "✨")
     arrived = E("a_arrived", "✨")
     verified = E("a_verified", "✅")
-    member_ic = E("a_member", "👤")
     link_ic = E("a_link", "🔗")
-    fire = "🔥"
-    gem = "💎"
 
     rules_ch = discord.utils.get(guild.channels, name=lambda n: n and "ʀᴜʟᴇꜱ" in n)
     gen_ch = discord.utils.get(guild.channels, name=lambda n: n and "ɢᴇɴᴇʀᴀʟ" in n)
     vids_ch = discord.utils.get(guild.channels, name=lambda n: n and "ɴᴇᴡ-ᴠɪᴅᴇᴏꜱ" in n)
-    socials_ch = discord.utils.get(guild.channels, name=lambda n: n and "ꜱᴏᴄɪᴀʟꜱ" in n)
     count = guild.member_count or 0
-
-    def ch_mention(c):
-        return c.mention if c else "—"
+    m = lambda c: c.mention if c else "—"
 
     description = (
-        f"🎉 **Hey {member.mention} {icon}**, welcome to **MCXSUPERX**! {party}{spark}\n\n"
-        f"{member_ic} **Member:** `{member.name}`\n"
-        f"{gem} **Member #:** `#{count}`\n"
-        f"{verified} **Auto-Role:** `⛏️ Member` assigned automatically\n\n"
-        f"📜 **Rules:** {ch_mention(rules_ch)}\n"
-        f"💬 **Chat:** {ch_mention(gen_ch)}  •  🎬 **New Videos:** {ch_mention(vids_ch)}\n"
-        f"{link_ic} **Socials:** {ch_mention(socials_ch)}\n\n"
-        f"▶️ **YouTube:** https://www.youtube.com/@MCxSUPERx-1M"
+        f"Hey {member.mention}, welcome to **MCXSUPERX**! 🎉\n\n"
+        f"👤 Member: `{member.name}`\n"
+        f"💎 Member #: `#{count}`\n"
+        f"{verified} Auto-Role: `⛏️ Member`\n\n"
+        f"📜 {m(rules_ch)}  •  💬 {m(gen_ch)}  •  🎬 {m(vids_ch)}\n"
+        f"{link_ic} https://www.youtube.com/@MCxSUPERx-1M"
     )
     embed = discord.Embed(
-        title=f"{fire} NEW MEMBER ARRIVED {arrived}",
+        title=f"🔥 NEW MEMBER ARRIVED {arrived}",
         description=description,
         color=0x2F7CF6,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     embed.set_thumbnail(url=member.display_avatar.url)
-    embed.set_footer(text=f"MCXSUPERX Community  •  Member #{count}")
+    embed.set_footer(text=f"MCXSUPERX • Member #{count}")
     file = None
     try:
         from welcome_assets import make_welcome_card
@@ -748,26 +737,19 @@ def _boost_payload(guild, member):
         target, next_level = 14, 3
     level_up = count in (2, 7, 14)
 
-    emojis = {e.name: f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in (guild.emojis if guild else [])}
-    party = emojis.get("al_party", "🎉")
-    spark = emojis.get("al_sparkles", "✨")
-    heart = emojis.get("al_heart", "💖")
-    trophy = emojis.get("al_trophy", "🏆")
-
     lines = [
-        f"🎉 **Thank you {member.mention}** for boosting **MCXSUPERX**! {party}{spark}",
+        f"Thank you {member.mention} for boosting **MCXSUPERX**! 🎉",
         "",
-        f"🚀 **Boost Streak:** `#{count}` {heart}",
-        f"💎 **Booster Role:** `🚀 ┃ ʙᴏᴏꜱᴛᴇʀ` assigned automatically",
-        f"📈 **Server Level:** `Level {tier}`",
+        f"🚀 Boost Streak: `#{count}`",
+        f"💎 Booster role: `🚀 ┃ ʙᴏᴏꜱᴛᴇʀ`",
+        f"📈 Server Level: `Level {tier}`",
     ]
     if count >= 14:
-        lines.append(f"🏆 **MAX LEVEL** — server Level 3 pe hai! Legend! {trophy}")
+        lines.append("🏆 Max level reached!")
     else:
-        need = target - count
-        lines.append(f"🎯 **Next Level:** `{need}` more boost(s) → `Level {next_level}` ({count}/{target})")
+        lines.append(f"🎯 `{target - count}` more boost(s) → Level {next_level} ({count}/{target})")
     if level_up:
-        lines.insert(1, f"🎊 **SERVER LEVEL UP!** Ab server **Level {tier}** pe pahunch gaya! {trophy}")
+        lines.insert(1, f"🎊 **Server Level Up!** Now **Level {tier}**")
 
     embed = discord.Embed(
         title="🚀 SERVER BOOSTED!",
@@ -776,7 +758,7 @@ def _boost_payload(guild, member):
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     embed.set_thumbnail(url=member.display_avatar.url)
-    embed.set_footer(text=f"MCXSUPERX • Boost Streak #{count} 🚀")
+    embed.set_footer(text=f"MCXSUPERX • Boost #{count}")
     return embed
 
 
