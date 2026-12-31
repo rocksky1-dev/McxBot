@@ -1257,25 +1257,58 @@ def _find_new_videos_channel(guild):
     return None
 
 
-def _yt_notify_embed(video: dict, hype: bool = False) -> discord.Embed:
-    title = video.get("title") or "New video"
+def _yt_emoji(guild, preferred=("a_arrived", "heart_rainbow", "al_party", "al_sparkles"), fallback="✨"):
+    if guild is None:
+        return fallback
+    emojis = {e.name: e for e in getattr(guild, "emojis", [])}
+    for name in preferred:
+        e = emojis.get(name)
+        if e:
+            return f"<{'a' if e.animated else ''}:{e.name}:{e.id}>"
+    return fallback
+
+
+def _yt_partial_emoji(guild, preferred=("a_link", "a_verified")):
+    if guild is None:
+        return None
+    emojis = {e.name: e for e in getattr(guild, "emojis", [])}
+    for name in preferred:
+        e = emojis.get(name)
+        if e:
+            try:
+                return discord.PartialEmoji(name=e.name, id=e.id, animated=e.animated)
+            except Exception:
+                return None
+    return None
+
+
+def _yt_notify_embed(video: dict, hype: bool = False, guild=None) -> discord.Embed:
+    title = (video.get("title") or "New video").strip()
     vid = video.get("id")
     url = video.get("url") or f"https://www.youtube.com/watch?v={vid}"
-    desc = (video.get("description") or "").strip()
-    if len(desc) > 300:
-        desc = desc[:300].rstrip() + "…"
     thumb = video.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
-    tag = "😱 **THIS IS CRAZYYYY!** 🤯" if hype else "🔥 **Naya video aa gaya hai!**"
+    arrived = _yt_emoji(guild, ("a_arrived", "al_sparkles"), "✨")
+    heart = _yt_emoji(guild, ("heart_rainbow", "al_heart"), "❤️")
+    party = _yt_emoji(guild, ("al_party", "steve_cake"), "🎉")
+    link_ic = _yt_emoji(guild, ("a_link", "al_sparkles"), "🔗")
+    verified = _yt_emoji(guild, ("a_verified",), "✅")
+    if hype:
+        desc = (
+            f"{heart} **THIS IS CRAZYYYY!** {party}\n\n"
+            f"{arrived} **Full video abhi dekho — link neeche hai!**\n"
+            f"{link_ic} [Watch on YouTube]({url}) {verified}"
+        )
+    else:
+        desc = (
+            f"{arrived} **Naya video upload ho gaya hai!** {party}\n\n"
+            f"{heart} **Full video dekho aur channel subscribe karo:**\n"
+            f"{link_ic} [Watch on YouTube]({url}) {verified}"
+        )
     embed = discord.Embed(
-        title=f"🎬 {title}",
+        title=title[:256],
         url=url,
-        description=(
-            (f"{desc}\n\n" if desc else "")
-            + f"{tag}\n"
-            + f"▶️ Full video dekho aur channel subscribe karo 👇\n"
-            + f"🔗 {url}"
-        )[:4000],
-        color=0xFF0033,
+        description=desc[:4000],
+        color=0xED1C24,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     embed.set_author(name=f"{video.get('author') or 'MCXSUPERX'} • YouTube", url=YOUTUBE_URL)
@@ -1286,26 +1319,44 @@ def _yt_notify_embed(video: dict, hype: bool = False) -> discord.Embed:
 
 
 class _YTWatchView(discord.ui.View):
-    def __init__(self, url: str):
+    def __init__(self, url: str, emoji=None):
         super().__init__(timeout=None)
-        self.add_item(discord.ui.Button(
-            label="Watch on YouTube", style=discord.ButtonStyle.link, url=url,
-            emoji="▶️",
-        ))
+        btn = discord.ui.Button(
+            label="Watch on YouTube",
+            style=discord.ButtonStyle.link,
+            url=url,
+        )
+        if emoji is not None:
+            try:
+                btn.emoji = emoji
+            except Exception:
+                pass
+        else:
+            btn.emoji = "▶️"
+        self.add_item(btn)
 
 
 async def _send_yt_notification(guild, channel, video):
     hype = random.random() < 0.3
-    line = random.choice(_YT_HYPE_LINES if hype else _YT_NORMAL_LINES)
-    embed = _yt_notify_embed(video, hype=hype)
+    arrived = _yt_emoji(guild, ("a_arrived", "al_sparkles"), "✨")
+    star = _yt_emoji(guild, ("heart_rainbow", "al_heart"), "❤️")
+    dance = _yt_emoji(guild, ("steve_dance", "parrot_vibe", "al_party"), "🎉")
+    link_ic = _yt_emoji(guild, ("a_link", "a_verified"), "🔗")
+    if hype:
+        content = f"{star} @everyone **THIS IS CRAZYYYY!** {dance} **Naya video aa gaya!** {arrived}"
+    else:
+        content = f"{arrived} @everyone **New Video Uploaded!** {dance} {link_ic}"
+    embed = _yt_notify_embed(video, hype=hype, guild=guild)
     url = video.get("url") or f"https://www.youtube.com/watch?v={video.get('id')}"
     me = guild.me
     can_everyone = bool(me and channel.permissions_for(me).mention_everyone)
-    content = line if can_everyone else line.replace("@everyone ", "").replace("@everyone", "")
+    if not can_everyone:
+        content = content.replace("@everyone ", "").replace("@everyone", "")
+    btn_emoji = _yt_partial_emoji(guild, ("a_link", "a_verified"))
     msg = await channel.send(
         content=content,
         embed=embed,
-        view=_YTWatchView(url),
+        view=_YTWatchView(url, emoji=btn_emoji),
         allowed_mentions=discord.AllowedMentions(everyone=can_everyone, roles=False, users=False),
     )
     try:
