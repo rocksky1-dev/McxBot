@@ -8,9 +8,9 @@ import os
 import random
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-FONT_BOLD = os.environ.get("MCX_FONT_BOLD", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
-FONT_COND = os.environ.get("MCX_FONT_COND", "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf")
-LOGO_PATH = os.environ.get("MCX_LOGO_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "logo.gif"))
+FONT_BOLD = os.environ.get("MCX_FONT_BOLD", "/data/user/0/z.zerocode/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf")
+FONT_COND = os.environ.get("MCX_FONT_COND", "/data/user/0/z.zerocode/files/usr/share/fonts/TTF/DejaVuSansCondensed-Bold.ttf")
+LOGO_PATH = os.environ.get("MCX_LOGO_PATH", "/storage/emulated/0/Download/bot_mcx_walk.gif")
 ASSET_DIR = os.path.dirname(os.path.abspath(__file__)) + "/assets"
 BANNER_PATH = ASSET_DIR + "/welcome_banner.gif"
 
@@ -29,13 +29,14 @@ def _font(path, size):
     return ImageFont.load_default()
 
 
-def _load_logo_frames():
+def _load_logo_frames(size=128):
     try:
         im = Image.open(LOGO_PATH)
         frames = []
-        for i in range(min(16, getattr(im, "n_frames", 1))):
+        n = min(20, getattr(im, "n_frames", 1))
+        for i in range(n):
             im.seek(i)
-            frames.append(im.convert("RGBA").resize((150, 150), Image.LANCZOS))
+            frames.append(im.convert("RGBA").resize((size, size), Image.LANCZOS))
         return frames
     except Exception:
         return []
@@ -47,144 +48,198 @@ def _circle_mask(size):
     return m
 
 
-def _bg(w, h):
-    """Dark blue techno gradient with subtle building shapes."""
-    img = Image.new("RGB", (w, h), (6, 12, 36))
-    d = ImageDraw.Draw(img)
+def _bg(w, h, glow_color=(40, 130, 255)):
+    """Deep blue radial-gradient background with faint city skyline (MineBots style)."""
+    img = Image.new("RGB", (w, h), (5, 12, 36))
+    px = img.load()
+    cx, cy = w // 2, int(h * 0.34)
+    maxd = math.hypot(w / 2, h / 2)
     for y in range(h):
-        t = y / max(1, h - 1)
-        r = int(8 + 14 * t)
-        g = int(18 + 22 * t)
-        b = int(52 + 58 * t)
-        d.line([(0, y), (w, y)], fill=(r, g, b))
-    # distant skyline
-    random.seed(7)
+        for x in range(0, w, 2):
+            d = math.hypot(x - cx, (y - cy) * 1.25) / maxd
+            t = max(0.0, 1.0 - d)
+            t = t * t
+            # vertical base gradient
+            vy = y / max(1, h - 1)
+            r = int(5 + 10 * vy + glow_color[0] * 0.28 * t)
+            g = int(14 + 18 * vy + glow_color[1] * 0.32 * t)
+            b = int(40 + 38 * vy + glow_color[2] * 0.36 * t)
+            c = (min(255, r), min(255, g), min(255, b))
+            px[x, y] = c
+            if x + 1 < w:
+                px[x + 1, y] = c
+    d = ImageDraw.Draw(img, "RGBA")
+    # subtle curved tech rings behind logo
+    for k, alpha in ((1.9, 22), (1.45, 30), (1.05, 38)):
+        rr = int(h * 0.52 * k)
+        d.ellipse([cx - rr, cy - rr // 2, cx + rr, cy + rr // 2], outline=(90, 170, 255, alpha), width=2)
+    # distant skyline (lighter blue silhouettes)
+    random.seed(21)
     x = 0
     while x < w:
-        bw = random.randint(26, 64)
-        bh = random.randint(30, 110)
-        d.rectangle([x, h - bh, x + bw, h], fill=(10 + random.randint(0, 10), 25, 70))
-        for wy in range(h - bh + 8, h - 8, 14):
-            for wx in range(x + 6, x + bw - 6, 12):
-                if random.random() < 0.35:
-                    d.rectangle([wx, wy, wx + 4, wy + 6], fill=(40, 90, 160))
-        x += bw + random.randint(2, 12)
+        bw = random.randint(22, 58)
+        bh = random.randint(int(h * 0.10), int(h * 0.34))
+        shade = random.randint(0, 10)
+        d.rectangle([x, h - bh, x + bw, h], fill=(12 + shade, 34 + shade, 88 + shade, 255))
+        for wy in range(h - bh + 7, h - 10, 13):
+            for wx in range(x + 6, x + bw - 5, 11):
+                if random.random() < 0.28:
+                    d.rectangle([wx, wy, wx + 4, wy + 6], fill=(110, 190, 255, 120))
+        x += bw + random.randint(1, 9)
+    # bottom fade
+    fade = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    fd = ImageDraw.Draw(fade)
+    for y in range(int(h * 0.72), h):
+        a = int(150 * max(0.0, (y - h * 0.72) / (h * 0.28)) ** 1.6)
+        fd.line([(0, y), (w, y)], fill=(3, 9, 28, a))
+    img = Image.alpha_composite(img.convert("RGBA"), fade)
     return img
 
 
-def _paste_logo(canvas, logo_frames, idx, cx, cy, size=150, border=(70, 170, 255)):
-    d = ImageDraw.Draw(canvas)
-    glow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse([cx - size // 2 - 10, cy - size // 2 - 10, cx + size // 2 + 10, cy + size // 2 + 10],
-               outline=(60, 150, 255, 160), width=6)
-    glow = glow.filter(ImageFilter.GaussianBlur(6))
-    canvas.alpha_composite(glow) if canvas.mode == "RGBA" else canvas.paste(glow, (0, 0), glow)
+def _paste_logo(canvas, logo_frames, idx, cx, cy, size=104, ring=(90, 190, 255)):
     if logo_frames:
         fr = logo_frames[idx % len(logo_frames)]
         if fr.size != (size, size):
             fr = fr.resize((size, size), Image.LANCZOS)
-        mask = _circle_mask(size)
-        canvas.paste(fr, (cx - size // 2, cy - size // 2), mask)
-    d.ellipse([cx - size // 2, cy - size // 2, cx + size // 2, cy + size // 2],
-              outline=border, width=4)
+        # glow halo
+        halo = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        hd = ImageDraw.Draw(halo)
+        r = size // 2 + 12
+        hd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(50, 140, 255, 110))
+        halo = halo.filter(ImageFilter.GaussianBlur(10))
+        canvas.alpha_composite(halo)
+        canvas.paste(fr, (cx - size // 2, cy - size // 2), _circle_mask(size))
+    d = ImageDraw.Draw(canvas)
+    r = size // 2 + 5
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*ring, 255), width=3)
+    r2 = size // 2 + 1
+    d.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], outline=(235, 248, 255, 230), width=3)
+    # rotating highlight arc
+    ang = (idx * 360 / 20) % 360
+    ra = size // 2 + 7
+    d.arc([cx - ra, cy - ra, cx + ra, cy + ra], ang, ang + 80, fill=(120, 225, 255, 255), width=3)
 
 
-def generate_banner_gif(path=BANNER_PATH, frames=24, w=W, h=H):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    logo_frames = _load_logo_frames()
+def _center_text(d, w, y, text, font, fill, stroke=None, stroke_w=0, anchor="la"):
+    tw = d.textlength(text, font=font)
+    x = (w - tw) / 2
+    d.text((x, y), text, font=font, fill=fill, stroke_width=stroke_w, stroke_fill=stroke, anchor=anchor)
+
+
+def _render_card(name: str, member_no, w: int, h: int, frames: int, duration: int,
+                 logo_size: int, title_size: int, name_size: int, scale_label: bool = True):
+    logo_frames = _load_logo_frames(logo_size)
     random.seed(11)
-    stars = [(random.randint(0, w), random.randint(0, h), random.random() * 6.28, random.randint(1, 2))
-             for _ in range(70)]
-    title_f = _font(FONT_COND, 46)
-    sub_f = _font(FONT_BOLD, 15)
-    small_f = _font(FONT_BOLD, 12)
+    stars = [(random.randint(0, w), random.randint(0, int(h * 0.7)),
+              random.random() * 6.28, random.randint(1, 2)) for _ in range(60)]
+    title_f = _font(FONT_COND, title_size)
+    label_f = _font(FONT_BOLD, max(10, int(title_size * 0.30)))
+    small_f = _font(FONT_BOLD, max(9, int(title_size * 0.27)))
+    name_f = _font(FONT_BOLD, name_size)
+    num_f = _font(FONT_BOLD, max(10, int(title_size * 0.29)))
+
+    name = (name or "Member").strip()[:16]
+    logo_cy = int(h * 0.19)
+    label_y = int(h * 0.39)
+    title_y = int(h * 0.46)
+    box_y0 = int(h * 0.635)
+    box_h = int(h * 0.155)
+    num_y = int(h * 0.815)
+
+    static_bg = _bg(w, h)
     out = []
     for i in range(frames):
-        base = _bg(w, h).convert("RGBA")
-        d = ImageDraw.Draw(base)
+        base = static_bg.copy()
+        d = ImageDraw.Draw(base, "RGBA")
+
         # twinkling stars
-        for sx, sy, ph, r in stars:
-            a = int(120 + 110 * math.sin(ph + i * 0.35))
-            a = max(20, min(255, a))
-            d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=(150, 220, 255, a))
-        # moving light beam
-        bx = int((i / frames) * (w + 220)) - 110
+        for sx, sy, ph, rr in stars:
+            a = max(35, min(230, int(130 + 100 * math.sin(ph + i * 0.38))))
+            d.ellipse([sx - rr, sy - rr, sx + rr, sy + rr], fill=(170, 225, 255, a))
+
+        # sweeping light beam
+        bx = int((i / frames) * (w + 260)) - 130
         beam = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         bd = ImageDraw.Draw(beam)
-        bd.polygon([(bx, 0), (bx + 70, 0), (bx - 40, h), (bx - 110, h)], fill=(80, 160, 255, 26))
+        bd.polygon([(bx, 0), (bx + 80, 0), (bx - 60, h), (bx - 140, h)], fill=(110, 190, 255, 22))
         base = Image.alpha_composite(base, beam)
-        d = ImageDraw.Draw(base)
-        # logo with rotating outer ring
-        cx, cy = w // 2, 108
-        _paste_logo(base, logo_frames, i, cx, cy, 140)
-        # arc highlight rotating
-        ang = (i * 360 / frames) % 360
-        d.arc([cx - 82, cy - 82, cx + 82, cy + 82], ang, ang + 70, fill=(90, 200, 255), width=3)
-        # texts
-        def center_text(y, text, font, fill, stroke=None):
-            tw = d.textlength(text, font=font)
-            d.text(((w - tw) / 2, y), text, font=font, fill=fill, stroke_width=2 if stroke else 0, stroke_fill=stroke)
-        center_text(196, "✦  NEW MEMBER ARRIVED  ✦", small_f, (120, 210, 255))
-        center_text(222, "WELCOME TO MCXSUPERX", title_f, (255, 255, 255), (10, 30, 80))
-        # underline glow
-        uw = 360 + int(30 * math.sin(i * 0.4))
-        d.line([((w - uw) / 2, 300), ((w + uw) / 2, 300)], fill=(80, 200, 255), width=3)
-        center_text(310, "Minecraft Videos • Streams • Memes • SMP", small_f, (205, 225, 255))
-        center_text(334, "Made by RockSky1", small_f, (255, 215, 90))
+        d = ImageDraw.Draw(base, "RGBA")
+
+        # logo
+        _paste_logo(base, logo_frames, i, w // 2, logo_cy, logo_size)
+        d = ImageDraw.Draw(base, "RGBA")
+
+        # "✦ NEW MEMBER ARRIVED ✦"
+        _center_text(d, w, label_y, "✦  NEW MEMBER ARRIVED  ✦", label_f, (105, 205, 255, 255))
+
+        # main title with slight shadow/glow
+        title = "WELCOME TO MCXSUPERX"
+        _center_text(d, w, title_y + 2, title, title_f, (5, 16, 46, 220))
+        _center_text(d, w, title_y, title, title_f, (255, 255, 255, 255))
+        # accent underline
+        line_w = int(w * 0.42) + int(14 * math.sin(i * 0.45))
+        ly = int(title_y + title_size * 1.17)
+        d.line([((w - line_w) / 2, ly), ((w + line_w) / 2, ly)], fill=(95, 195, 255, 190), width=2)
+
+        # name box (small section)
+        box_w = max(int(w * 0.40), int(d.textlength(name, font=name_f) + w * 0.16))
+        box_w = min(box_w, int(w * 0.82))
+        x0 = (w - box_w) // 2
+        pulse = int(70 + 45 * math.sin(i / frames * 2 * math.pi))
+        # outer glow
+        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.rounded_rectangle([x0 - 3, box_y0 - 3, x0 + box_w + 3, box_y0 + box_h + 3],
+                             radius=10, fill=(60, 160, 255, pulse))
+        glow = glow.filter(ImageFilter.GaussianBlur(8))
+        base = Image.alpha_composite(base, glow)
+        d = ImageDraw.Draw(base, "RGBA")
+        d.rounded_rectangle([x0, box_y0, x0 + box_w, box_y0 + box_h], radius=9,
+                            fill=(7, 23, 66, 225), outline=(90, 195, 255, 255), width=2)
+        # inner top highlight line
+        d.line([(x0 + 14, box_y0 + 3), (x0 + box_w - 14, box_y0 + 3)], fill=(180, 235, 255, 90), width=1)
+        tw = d.textlength(name, font=name_f)
+        d.text(((w - tw) / 2, box_y0 + (box_h - name_size) / 2 - 1), name, font=name_f, fill=(150, 232, 255, 255))
+
+        # member number
+        if member_no is not None:
+            num_txt = f"MEMBER  #{member_no}"
+        else:
+            num_txt = "MEMBER"
+        _center_text(d, w, num_y, num_txt, num_f, (210, 238, 255, 235))
+
+        if scale_label:
+            _center_text(d, w, int(h * 0.895), "MINECRAFT  •  VIDEOS  •  STREAMS  •  SMP",
+                         small_f, (120, 175, 235, 200))
+
         out.append(base.convert("RGB"))
-    # quantize + save
     q = [f.quantize(colors=128, method=Image.FASTOCTREE, dither=Image.NONE) for f in out]
-    q[0].save(path, save_all=True, append_images=q[1:], duration=90, loop=0, optimize=True, disposal=1)
+    buf = io.BytesIO()
+    q[0].save(buf, format="GIF", save_all=True, append_images=q[1:], duration=duration, loop=0,
+              optimize=True, disposal=1)
+    buf.seek(0)
+    return buf
+
+
+def generate_banner_gif(path=BANNER_PATH, frames=20, w=W, h=H):
+    """Pinned preview banner with placeholder name section."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    buf = _render_card("YOUR NAME", 17, w, h, frames, 85,
+                       logo_size=120, title_size=46, name_size=30)
+    with open(path, "wb") as f:
+        f.write(buf.getvalue())
     return path
 
 
 def make_welcome_card(username: str, member_no: int | None = None) -> io.BytesIO:
-    """Dynamic animated welcome card with the joining user's name."""
-    logo_frames = _load_logo_frames()
-    w, h, n = 640, 280, 16
-    random.seed(5)
-    stars = [(random.randint(0, w), random.randint(0, h), random.random() * 6.28) for _ in range(40)]
-    name_f = _font(FONT_COND, 34)
-    small_f = _font(FONT_BOLD, 12)
-    mid_f = _font(FONT_BOLD, 17)
-    out = []
-    name = (username or "Member")[:18]
-    for i in range(n):
-        base = _bg(w, h).convert("RGBA")
-        d = ImageDraw.Draw(base)
-        for sx, sy, ph in stars:
-            a = max(30, min(255, int(130 + 110 * math.sin(ph + i * 0.4))))
-            d.ellipse([sx - 1, sy - 1, sx + 1, sy + 1], fill=(160, 220, 255, a))
-        _paste_logo(base, logo_frames, i, w // 2, 66, 86)
-        def center_text(y, text, font, fill, stroke=None):
-            tw = d.textlength(text, font=font)
-            d.text(((w - tw) / 2, y), text, font=font, fill=fill, stroke_width=2 if stroke else 0, stroke_fill=stroke)
-        center_text(122, "✦  NEW MEMBER ARRIVED  ✦", small_f, (120, 210, 255))
-        center_text(148, "WELCOME TO MCXSUPERX", name_f, (255, 255, 255), (10, 30, 80))
-        # name box
-        box_w = max(260, int(d.textlength(name, font=mid_f)) + 70)
-        x0 = (w - box_w) // 2
-        glow = int(120 + 80 * math.sin(i * 0.5))
-        d.rounded_rectangle([x0, 204, x0 + box_w, 244], radius=8, outline=(60, 170, 255), width=2,
-                            fill=(8, 22, 62))
-        tw = d.textlength(name, font=mid_f)
-        d.text(((w - tw) / 2, 214), name, font=mid_f, fill=(140, 225, 255))
-        if member_no:
-            t = f"Member #{member_no}  •  Made by RockSky1"
-        else:
-            t = "Made by RockSky1"
-        center_text(252, t, small_f, (200, 220, 255))
-        out.append(base.convert("RGB"))
-    q = [f.quantize(colors=96, method=Image.FASTOCTREE, dither=Image.NONE) for f in out]
-    buf = io.BytesIO()
-    q[0].save(buf, format="GIF", save_all=True, append_images=q[1:], duration=80, loop=0, optimize=True, disposal=1)
-    buf.seek(0)
-    return buf
+    """Dynamic animated welcome card with the joining user's name + member number."""
+    return _render_card(username, member_no, 700, 290, 18, 75,
+                        logo_size=88, title_size=35, name_size=23)
 
 
 if __name__ == "__main__":
     path = generate_banner_gif()
     print("banner:", path, os.path.getsize(path) // 1024, "KB")
-    card = make_welcome_card("RockSky1", 23)
+    card = make_welcome_card("RockSky1", 17)
     print("card bytes:", len(card.getvalue()), "OK" if card.getvalue()[:3] == b"GIF" else "BAD")
+    open("/data/user/0/z.zerocode/files/usr/tmp/opencode/welcome_card_preview.gif", "wb").write(card.getvalue())

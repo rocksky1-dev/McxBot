@@ -681,6 +681,8 @@ def _welcome_payload(guild, member):
     verified = E("a_verified", "✅")
     member_ic = E("a_member", "👤")
     link_ic = E("a_link", "🔗")
+    fire = "🔥"
+    gem = "💎"
 
     rules_ch = discord.utils.get(guild.channels, name=lambda n: n and "ʀᴜʟᴇꜱ" in n)
     gen_ch = discord.utils.get(guild.channels, name=lambda n: n and "ɢᴇɴᴇʀᴀʟ" in n)
@@ -688,28 +690,27 @@ def _welcome_payload(guild, member):
     socials_ch = discord.utils.get(guild.channels, name=lambda n: n and "ꜱᴏᴄɪᴀʟꜱ" in n)
     count = guild.member_count or 0
 
-    lines = [
-        f"🎉 **Hey {member.mention} {icon}**, welcome to **MCXSUPERX**! {party}{spark}",
-        "",
-        f"{member_ic} **Member:** `{member.name}`",
-        f"🏅 **Member #:** `{count}`",
-        f"{verified} **Auto-Role:** `⛏️ Member` assigned automatically",
-        "",
-        f"📜 Rules padho → {rules_ch.mention if rules_ch else '#'}",
-        f"💬 Chat shuru karo → {gen_ch.mention if gen_ch else '#'}",
-        f"🎬 Naye videos → {vids_ch.mention if vids_ch else '#'}",
-        f"🔗 Socials → {socials_ch.mention if socials_ch else '#'}",
-        "",
-        "▶️ YouTube: https://youtube.com/@mcxsuperx",
-    ]
+    def ch_mention(c):
+        return c.mention if c else "—"
+
+    description = (
+        f"🎉 **Hey {member.mention} {icon}**, welcome to **MCXSUPERX**! {party}{spark}\n\n"
+        f"{member_ic} **Member:** `{member.name}`\n"
+        f"{gem} **Member #:** `#{count}`\n"
+        f"{verified} **Auto-Role:** `⛏️ Member` assigned automatically\n\n"
+        f"📜 **Rules:** {ch_mention(rules_ch)}\n"
+        f"💬 **Chat:** {ch_mention(gen_ch)}  •  🎬 **New Videos:** {ch_mention(vids_ch)}\n"
+        f"{link_ic} **Socials:** {ch_mention(socials_ch)}\n\n"
+        f"▶️ **YouTube:** https://youtube.com/@mcxsuperx"
+    )
     embed = discord.Embed(
-        title="🔥 NEW MEMBER ARRIVED ✨",
-        description="\n".join(lines),
-        color=0x3B82F6,
+        title=f"{fire} NEW MEMBER ARRIVED {arrived}",
+        description=description,
+        color=0x2F7CF6,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     embed.set_thumbnail(url=member.display_avatar.url)
-    embed.set_footer(text="MCXSUPERX • Made by RockSky1 ✨", icon_url=guild.icon.url if guild.icon else None)
+    embed.set_footer(text=f"MCXSUPERX Community  •  Member #{count}")
     file = None
     try:
         from welcome_assets import make_welcome_card
@@ -719,154 +720,6 @@ def _welcome_payload(guild, member):
     except Exception as e:
         print(f"[!] welcome card generation failed: {e}", flush=True)
     return embed, file
-
-
-def create_bot(privileged: bool):
-    global LIMITED
-    LIMITED = not privileged
-    intents = discord.Intents.default()
-    if privileged:
-        intents.message_content = True
-        intents.members = True
-    client = discord.Client(intents=intents)
-    tree = app_commands.CommandTree(client)
-
-    emoji_group = EmojiGroup()
-    emoji_group.add_command(AddGroup())
-    tree.add_command(emoji_group)
-    tree.add_command(AutoModGroup())
-    tree.add_command(RolesGroup())
-
-    @client.event
-    async def on_ready():
-        guild_obj = discord.Object(id=GUILD_ID)
-        try:
-            tree.copy_global_to(guild=guild_obj)
-            synced = await tree.sync(guild=guild_obj)
-            print(f"[+] Logged in as {client.user} | synced {len(synced)} top-level command(s)", flush=True)
-        except Exception as e:
-            print(f"[!] Command sync failed: {e}", flush=True)
-        try:
-            await client.change_presence(
-                activity=discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name="over MCXSUPERX • /automod • /emojis",
-                ),
-                status=discord.Status.online,
-            )
-        except Exception:
-            pass
-        await _startup_sync(client)
-
-    async def _startup_sync(client):
-        if LIMITED:
-            print("[!] LIMITED MODE: privileged intents OFF -> using REST message polling AutoMod.", flush=True)
-            print("    (Auto role sync on join still needs Server Members intent in Developer Portal.)", flush=True)
-            poller = RestAutoModPoller()
-            client._automod_poller = poller
-            asyncio.create_task(poller.run(_api, GUILD_ID))
-            asyncio.create_task(_member_count_loop(_api, GUILD_ID))
-            print("[+] AutoMod: ON (REST polling mode, 3s interval)", flush=True)
-            print("[+] Member count updater: ON (45s interval)", flush=True)
-        else:
-            g = client.get_guild(GUILD_ID)
-            if g:
-                try:
-                    added = await sync_member_roles(g)
-                    print(f"[+] Auto Role Sync on startup: added Member role to {added} members", flush=True)
-                except Exception as e:
-                    print(f"[!] startup role sync failed: {e}", flush=True)
-            asyncio.create_task(_member_count_loop(_api, GUILD_ID))
-            print(f"[+] AutoMod: {'ON' if STATE.get('enabled', True) else 'OFF'} (default ON, full monitoring active)", flush=True)
-            print("[+] Member count updater: ON", flush=True)
-
-    async def _limited_role_sync_loop():
-        while LIMITED:
-            await asyncio.sleep(300)
-            try:
-                added = await asyncio.to_thread(rest_sync_member_roles)
-                if added > 0:
-                    print(f"[+] Periodic role sync: added Member role to {added} members", flush=True)
-            except Exception as e:
-                print(f"[!] periodic role sync error: {e}", flush=True)
-
-    if privileged:
-        @client.event
-        async def on_message(message: discord.Message):
-            if message.author.bot or not message.guild:
-                return
-            if message.guild.id != GUILD_ID:
-                return
-            if not STATE.get("enabled", True):
-                return
-            now = time.time()
-            dq = _message_times[message.author.id]
-            dq.append(now)
-            while dq and now - dq[0] > FLOOD_WINDOW:
-                dq.popleft()
-            if len(dq) >= FLOOD_LIMIT:
-                dq.clear()
-                await _apply_violation(message, "Spam / flood (बहुत जल्दी messages)")
-                return
-            content = (message.content or "").lower().translate(LEET_MAP)
-            norm = re.sub(r"(.)\1{2,}", r"\1", content)
-            m = ABUSE_PATTERN.search(content) or ABUSE_PATTERN.search(norm)
-            if m:
-                await _apply_violation(message, f"Abusive language (`{m.group(0)}`)")
-
-        @client.event
-        async def on_member_join(member: discord.Member):
-            if member.guild.id != GUILD_ID:
-                return
-            if member.bot:
-                return
-            role = _member_role(member.guild)
-            if role and role not in member.roles:
-                try:
-                    await member.add_roles(role, reason="Auto Role Sync: Member")
-                except Exception as e:
-                    print(f"[!] auto-role failed for {member}: {e}", flush=True)
-            # rich MineBots-style welcome message
-            try:
-                ch = _find_channel(member.guild, ["ᴡᴇʟᴄᴏᴍᴇ", "welcome", "👋"])
-                if ch:
-                    embed, file = _welcome_payload(member.guild, member)
-                    content = f"✨ Welcome {member.mention} 🎉!"
-                    if file is not None:
-                        await ch.send(content=content, embed=embed, file=file)
-                    else:
-                        await ch.send(content=content, embed=embed)
-            except Exception as e:
-                print(f"[!] welcome message failed: {e}", flush=True)
-            try:
-                await _update_member_count(_api, str(GUILD_ID))
-            except Exception:
-                pass
-
-    return client
-
-
-def _intents_flags() -> tuple[bool, bool]:
-    """Return (members_intent, message_content_intent) from application flags.
-
-    Discord sets GATEWAY_*_LIMITED bits (15/19) instead of full bits (14/18)
-    for apps under 100 guilds even when the intents ARE enabled in the portal,
-    so both variants must be accepted.
-    """
-    try:
-        app = _api().request("GET", "/applications/@me")
-        flags = int(app.get("flags", 0))
-        members = bool(flags & ((1 << 14) | (1 << 15)))
-        content = bool(flags & ((1 << 18) | (1 << 19)))
-        return members, content
-    except Exception as e:
-        print(f"[!] Could not check application flags: {e}", flush=True)
-        return False, False
-
-
-def _privileged_intents_enabled() -> bool:
-    members, content = _intents_flags()
-    return members and content
 
 
 async def _health_server():
