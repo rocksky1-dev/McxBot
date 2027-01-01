@@ -3452,7 +3452,11 @@ async def _ticket_close(guild, channel, ticket: dict, closed_by):
     cfg = _ticket_config()
     log_ch = guild.get_channel(int(cfg.get("log_channel_id") or 0)) if cfg.get("log_channel_id") else None
     if log_ch is None:
-        log_ch = _find_channel(guild, ("ticket-log", "ticketlog", "mod-logs", "modlog"))
+        for ch in guild.text_channels:
+            cname_c = ai_compact(ch.name)
+            if any(h in cname_c for h in ("ticketlog", "ticketlogs", "modlogs", "modlog")):
+                log_ch = ch
+                break
     file = discord.File(io.BytesIO(transcript.encode("utf-8")), filename=f"ticket-{channel.id}.txt")
     emb = discord.Embed(
         title="🎫 Ticket Closed",
