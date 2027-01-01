@@ -3823,6 +3823,77 @@ def _serverinfo_embed(guild) -> discord.Embed:
 
 
 
+
+DISCORD_INVITE_RE = re.compile(
+    r"(?i)(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite|dsc\.gg|discord\.me|discord\.io)/[a-z0-9][a-z0-9-]{1,40}"
+)
+
+
+def _contains_discord_invite(text: str) -> bool:
+    return bool(text and DISCORD_INVITE_RE.search(text))
+
+
+async def _delete_note_later(msg):
+    await asyncio.sleep(8)
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+async def _handle_invite_promo(message: discord.Message) -> bool:
+    content = message.content or ""
+    if not _contains_discord_invite(content):
+        return False
+    guild = message.guild
+    author = message.author if isinstance(message.author, discord.Member) else (guild.get_member(message.author.id) if guild else None)
+    # Staff/owners are allowed to share invite links when needed.
+    if author is not None and (_is_ai_staff(author) or _has_perm(author, "manage_messages", "manage_guild")):
+        return False
+    deleted = False
+    try:
+        await message.delete()
+        deleted = True
+    except Exception:
+        pass
+    if not deleted:
+        return False
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    emb = discord.Embed(
+        title=f"{E('mc_deny', '🚫')} Discord Invite Not Allowed",
+        description=f"{message.author.mention} — **Don't Promote Your Dc Server Here.**",
+        color=0xEF4444,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_footer(text=_clean_footer(guild, "Invite Protection"))
+    note = None
+    try:
+        note = await message.channel.send(
+            embed=emb,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        )
+        asyncio.create_task(_delete_note_later(note))
+    except Exception:
+        pass
+    try:
+        log_emb = discord.Embed(
+            title="🚫 Invite Link Deleted",
+            description=(
+                f"**User:** {message.author.mention} (`{message.author}` | `{message.author.id}`)\n"
+                f"**Channel:** {message.channel.mention}\n"
+                f"**Message:** `{content[:400]}`"
+            ),
+            color=0xEF4444,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        log_emb.set_footer(text=_clean_footer(guild))
+        await _modlog(guild, log_emb)
+    except Exception:
+        pass
+    print(f"[INVITE-GUARD] Deleted invite promo from {message.author} in #{message.channel.name}", flush=True)
+    return True
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -4115,6 +4186,11 @@ def create_bot(privileged: bool):
                 return
             if await _handle_ticket_message(message, client):
                 return
+            try:
+                if await _handle_invite_promo(message):
+                    return
+            except Exception as e:
+                print(f"[!] invite guard error: {e}", flush=True)
             if _asks_about_mcx(message, message.guild):
                 await _handle_mcx_identity_question(message)
                 return
