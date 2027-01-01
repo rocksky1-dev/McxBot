@@ -4484,26 +4484,30 @@ class MCGuessView(discord.ui.View):
         self._build()
 
     def _build(self):
-        for opt in self.options:
-            btn = discord.ui.Button(label=opt, style=discord.ButtonStyle.primary)
+        guess_em = _inv_partial(self.guild, "mc_guess")
+        for i, opt in enumerate(self.options):
+            btn = discord.ui.Button(label=opt, style=discord.ButtonStyle.primary, row=i // 2)
+            if guess_em is not None:
+                btn.emoji = guess_em
             btn.callback = self._make_cb(opt)
             self.add_item(btn)
 
     def _question_embed(self) -> discord.Embed:
         E = lambda n, d: _inv_emoji(self.guild, n, d)
         emb = discord.Embed(
-            title=f"⛏️ 𝐌𝐂 𝐆𝐔𝐄𝐒𝐒 𝐂𝐇𝐀𝐋𝐋𝐄𝐍𝐆𝐄 {E('heart_rainbow', '💖')}",
+            title=f"{E('mc_guess', '⛏️')} 𝐌𝐂 𝐆𝐔𝐄𝐒𝐒 𝐂𝐇𝐀𝐋𝐋𝐄𝐍𝐆𝐄",
             description=(
-                f"**Hint:** {self.hint_emoji} {self.hint_desc}\n"
-                f"**Category:** `{self.category}`\n\n"
-                f"👥 **Open to everyone** — first correct guess wins!\n"
-                f"⏱️ **45 seconds** • faster guess = more XP"
+                f"**{self.hint_emoji} {self.hint_desc}**\n\n"
+                f"{E('heart_rainbow', '💖')} **Open to everyone** — first correct guess wins the round."
             ),
-            color=0x2F7CF6,
+            color=0x6366F1,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
         )
-        emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
-        emb.set_footer(text=_clean_footer(self.guild, "MC Guess • +15 XP + Speed Bonus"))
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.add_field(name="Category", value=f"`{self.category}`", inline=True)
+        emb.add_field(name="Time Limit", value="`45 seconds`", inline=True)
+        emb.add_field(name="Reward", value="`+15 XP + Speed Bonus`", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "Pick an option below • Wrong picks get locked"))
         return emb
 
     def _make_cb(self, opt):
@@ -4521,20 +4525,18 @@ class MCGuessView(discord.ui.View):
             self.attempted.add(interaction.user.id)
             E = lambda n, d: _inv_emoji(self.guild, n, d)
             if opt != self.answer:
-                # Wrong guess: lock only that option, keep the round open for everyone else.
                 for item in self.children:
                     if isinstance(item, discord.ui.Button) and item.label == opt:
                         item.style = discord.ButtonStyle.danger
                         item.disabled = True
                 await interaction.response.send_message(
-                    f"❌ **{opt}** is not the answer. Try another option next time!", ephemeral=True
+                    f"❌ **{opt}** is not the answer. Wait for another round to try again!", ephemeral=True
                 )
                 try:
                     await interaction.message.edit(view=self)
                 except Exception:
                     pass
                 return
-            # Correct answer — first correct guesser wins the round.
             self.done = True
             elapsed = max(0.0, time.time() - self.started_at)
             speed_bonus = max(0, int((40.0 - elapsed) / 3.0))
@@ -4545,18 +4547,19 @@ class MCGuessView(discord.ui.View):
                     if item.label == self.answer:
                         item.style = discord.ButtonStyle.success
             emb = discord.Embed(
-                title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}",
+                title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓 𝐀𝐍𝐒𝐖𝐄𝐑 {E('al_party', '🎉')}",
                 description=(
-                    f"🏆 **{interaction.user.mention}** guessed it first: **{self.answer}**\n"
-                    f"⏱️ Time: `{elapsed:.1f}s` • ⚡ Speed Bonus: `+{speed_bonus} XP`\n"
-                    f"🎁 Reward: **+{xp} XP**"
+                    f"## **{self.answer}**\n\n"
+                    f"{E('inv_top', '🏆')} **Winner:** {interaction.user.mention}\n"
+                    f"⏱️ **Time:** `{elapsed:.1f}s` • ⚡ **Speed Bonus:** `+{speed_bonus} XP`\n"
+                    f"🎁 **Reward:** **+{xp} XP**"
                 ),
                 color=0x22C55E,
                 timestamp=datetime.datetime.now(datetime.timezone.utc),
             )
-            emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
+            emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
             emb.set_thumbnail(url=interaction.user.display_avatar.url)
-            emb.set_footer(text=_clean_footer(self.guild, "MC Guess"))
+            emb.set_footer(text=_clean_footer(self.guild, "MC Guess • Round Complete"))
             try:
                 await interaction.response.edit_message(embed=emb, view=self)
             except Exception:
@@ -4572,13 +4575,18 @@ class MCGuessView(discord.ui.View):
             item.disabled = True
         if self.message is not None:
             try:
+                E = lambda n, d: _inv_emoji(self.guild, n, d)
                 emb = discord.Embed(
-                    title="⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏!",
-                    description=f"Nobody guessed it in time.\n**Correct answer:** **{self.answer}**\nStart a new round with `/mcguess`.",
+                    title="⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏",
+                    description=(
+                        f"Nobody guessed it in time.\n\n"
+                        f"**Correct answer:** **{self.answer}**\n"
+                        f"Start a new round with `/mcguess`."
+                    ),
                     color=0x64748B,
                     timestamp=datetime.datetime.now(datetime.timezone.utc),
                 )
-                emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
+                emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
                 emb.set_footer(text=_clean_footer(self.guild, "MC Guess"))
                 await self.message.edit(embed=emb, view=self)
             except Exception:
