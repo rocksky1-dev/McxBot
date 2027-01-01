@@ -155,6 +155,65 @@ def _next_mute(count: int):
     return MUTE_STEPS[-1][1], MUTE_STEPS[-1][2]
 
 
+
+def _mod_alert_embed(
+    guild,
+    *,
+    title: str,
+    color: int,
+    member,
+    reason: str,
+    action: str,
+    channel=None,
+    proof: str = "",
+    jump_url: str = "",
+    severity: str = "",
+    attachments=None,
+):
+    """Compact professional moderation alert (used in logs + owner DMs)."""
+    name = getattr(member, "name", None) or str(member or "Unknown")
+    uid = getattr(member, "id", "")
+    mention = getattr(member, "mention", f"<@{uid}>" if uid else f"`{name}`")
+    avatar = getattr(member, "display_avatar", None)
+    avatar_url = avatar.url if avatar is not None else None
+
+    title_parts = [title]
+    if severity:
+        title_parts.append(f"({severity.upper()})")
+    emb = discord.Embed(
+        title=" ".join(title_parts),
+        color=color,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    if avatar_url:
+        emb.set_author(name=f"{name} • {uid}", icon_url=avatar_url)
+        emb.set_thumbnail(url=avatar_url)
+    else:
+        emb.set_author(name=f"{name} • {uid}")
+
+    emb.add_field(name="User", value=f"{mention} (`{name}`)", inline=True)
+    if channel is not None:
+        ch_txt = getattr(channel, "mention", f"`{channel}`")
+        emb.add_field(name="Channel", value=ch_txt, inline=True)
+    emb.add_field(name="Action", value=action or "—", inline=True)
+    emb.add_field(name="Reason", value=(reason or "—")[:500], inline=False)
+
+    if proof:
+        clean = proof.strip()
+        if len(clean) > 280:
+            clean = clean[:280] + "…"
+        emb.add_field(name="Proof", value=f"```{clean.replace('```', '` ` `')}```", inline=False)
+    if attachments:
+        links = [f"[file {i + 1}]({u})" for i, u in enumerate(list(attachments)[:3])]
+        emb.add_field(name="Attachments", value=" • ".join(links), inline=False)
+    if jump_url:
+        emb.add_field(name="Jump", value=f"[Open Message]({jump_url})", inline=False)
+
+    footer_extra = f"#{channel.name}" if getattr(channel, "name", None) else ""
+    emb.set_footer(text=_clean_footer(guild, footer_extra) if guild else "McxBot AI • Powered By RockSky1")
+    return emb
+
+
 async def _modlog(guild: discord.Guild, embed: discord.Embed):
     ch = _find_channel(guild, MODLOG_CHANNEL_HINTS)
     if ch:
@@ -191,27 +250,25 @@ async def _apply_violation(message: discord.Message, reason: str):
     except Exception:
         pass
 
-    embed = discord.Embed(
-        title="🔨 AutoMod Action",
-        description=f"{member.mention} was muted for **{label}**.",
+    embed = _mod_alert_embed(
+        message.guild,
+        title="AutoMod Action",
         color=0xE74C3C,
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
+        member=member,
+        reason=reason,
+        action=f"Timeout {label} • Violation #{rec['count']}",
+        channel=message.channel,
+        proof=message.content or "(attachment only)",
+        jump_url=getattr(message, "jump_url", ""),
+        attachments=[a.url for a in (message.attachments or [])][:3],
     )
-    embed.add_field(name="Reason", value=reason, inline=True)
-    embed.add_field(name="Violation", value=f"#{rec['count']}", inline=True)
-    embed.add_field(name="Duration", value=label, inline=True)
-    embed.set_footer(text="MCXSUPERX AutoMod • Made by RockSky1")
     await _modlog(message.guild, embed)
-
     try:
         note = await message.channel.send(
-            f"🔇 {member.mention} ko **{label}** ke liye mute kiya gaya — {reason}"
+            f"🔇 {member.mention} — **{label}** mute. {reason}",
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
         )
-        await asyncio.sleep(8)
-        try:
-            await note.delete()
-        except Exception:
-            pass
+        asyncio.create_task(_delete_note_later(note))
     except Exception:
         pass
     return seconds, label, rec["count"]
@@ -1496,31 +1553,26 @@ async def _apply_ai_scan_verdict(client, guild, channel, messages, item):
     modlog = _find_channel(guild, MODLOG_CHANNEL_HINTS)
     color = 0xEF4444 if sev == "high" else (0xF59E0B if sev == "medium" else 0x1677FF)
     proof = (msg.content or "").strip()[:600] or "(attachment only)"
-    att_links = [a.url for a in msg.attachments][:5]
-    lines = [
-        f"👤 **User:** {msg.author.mention} (`{msg.author}` | `{msg.author.id}`)",
-        f"📍 **Channel:** {channel.mention}",
-        f"🧠 **AI Reason:** {reason}",
-        f"⚙️ **Action Taken:** {' • '.join(taken)}",
-        f"🔗 **Jump:** [Open Message]({msg.jump_url})",
-        f"📝 **Proof:**\n>>> {proof}",
-    ]
-    if att_links:
-        lines.append("🖼️ **Attachments:** " + " • ".join(f"[file {i + 1}]({u})" for i, u in enumerate(att_links)))
-    embed = discord.Embed(
-        title=f"🚨 AI Chat Mod Report ({sev.upper()})",
-        description="\n".join(lines)[:4000],
+    att_links = [a.url for a in msg.attachments][:3]
+    taken_clean = " • ".join(t.split(" ", 1)[-1] if any(ch.isalpha() for ch in t) else t for t in taken)
+    embed = _mod_alert_embed(
+        guild,
+        title="AI Mod Report",
         color=color,
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
+        member=msg.author,
+        reason=reason,
+        action=taken_clean,
+        channel=channel,
+        proof=proof,
+        jump_url=msg.jump_url,
+        severity=sev,
+        attachments=att_links,
     )
-    embed.set_thumbnail(url=msg.author.display_avatar.url)
-    embed.set_footer(text="McxBot AI • Powered By RockSky1")
     if modlog:
         try:
             await modlog.send(
-                content=f"🚨 AI Auto-Mod action on {msg.author.mention}" if wants_timeout else None,
                 embed=embed,
-                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=False),
             )
         except Exception as e:
             print(f"[!] AI modlog send failed: {e}", flush=True)
@@ -1545,17 +1597,10 @@ async def _apply_ai_scan_verdict(client, guild, channel, messages, item):
         save_state(STATE)
     except Exception as e:
         print(f"[!] Could not save AI incident: {e}", flush=True)
-    # DM the owners (MCXSUPERX + RockSky1) about who abused
+    # DM the owners (MCXSUPERX + RockSky1) — same compact embed, no extra text
     for owner in _owner_members(guild):
         try:
-            await owner.send(
-                content=(
-                    f"🚨 **AI Auto-Mod Report — kon gali/violation kar raha hai:**\n"
-                    f"{msg.author.mention} (`{msg.author}` | `{msg.author.id}`) in {channel.mention}\n"
-                    f"**Reason:** {reason}"
-                ),
-                embed=embed,
-            )
+            await owner.send(embed=embed)
         except Exception:
             pass
     print(f"[AI-MOD] {sev.upper()} {msg.author} in #{channel.name}: {reason} -> {'; '.join(taken)}", flush=True)
@@ -3876,17 +3921,19 @@ async def _handle_invite_promo(message: discord.Message) -> bool:
     except Exception:
         pass
     try:
-        log_emb = discord.Embed(
-            title="🚫 Invite Link Deleted",
-            description=(
-                f"**User:** {message.author.mention} (`{message.author}` | `{message.author.id}`)\n"
-                f"**Channel:** {message.channel.mention}\n"
-                f"**Message:** `{content[:400]}`"
-            ),
+        author_m = author if isinstance(author, discord.Member) else message.author
+        log_emb = _mod_alert_embed(
+            guild,
+            title="Invite Link Deleted",
             color=0xEF4444,
-            timestamp=datetime.datetime.now(datetime.timezone.utc),
+            member=author_m,
+            reason="Don't Promote Your Dc Server Here",
+            action="Message deleted • Warning posted",
+            channel=message.channel,
+            proof=content,
+            jump_url=getattr(message, "jump_url", ""),
+            attachments=[a.url for a in (message.attachments or [])][:3],
         )
-        log_emb.set_footer(text=_clean_footer(guild))
         await _modlog(guild, log_emb)
     except Exception:
         pass
