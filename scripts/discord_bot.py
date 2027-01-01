@@ -4239,7 +4239,7 @@ async def _state_backup_loop(client):
 
 
 # ---------------------------------------------------------------------------
-# Mini Games — MC Guess, Blockle, Reaction Race, Tic-Tac-Toe
+# Mini Games — MC Guess, True or False, Reaction Race, Tic-Tac-Toe
 # ---------------------------------------------------------------------------
 async def _award_xp(member, amount: int, channel=None):
     """Give XP from mini-games (no cooldown) and announce level-up in channel."""
@@ -4447,266 +4447,252 @@ async def mcguess_cmd(interaction: discord.Interaction):
         print(f"[!] mcguess failed: {e}", flush=True)
 
 
-# ----- Blockle (Minecraft Wordle) -----
-BLOCKLE_WORDS = [
-    "STONE", "GRASS", "SWORD", "APPLE", "BREAD", "TORCH", "CHEST", "SHEEP", "SKULL", "SLIME",
-    "BLAZE", "GHAST", "STEVE", "PEARL", "ARMOR", "ARROW", "WHEAT", "SUGAR", "PAPER", "MELON",
-    "COCOA", "FLINT", "BRICK", "GLASS", "WATER", "TOTEM", "SPAWN", "BIOME", "CHUNK", "HORSE",
-    "SQUID", "GOLEM", "MAGMA", "CACTUS", "BERRY", "ANVIL", "LEVER", "PLATE", "CLOCK", "STEEL",
-    "SHIELD", "HELMET", "BOOTS", "BOAT", "SADDLE", "BUCKET", "SHEARS", "CORAL", "SCULK", "CANDLE",
-    "BANNER", "LANTERN", "ENDER", "NETHER", "PORTAL", "PIGLIN", "WITHER", "DRAGON", "VILLAGE",
-    "RAVINE", "TEMPLE", "DESERT", "FOREST", "SWAMP", "TAIGA", "PLAINS", "JUNGLE", "MESA",
-    "OCEAN", "RIVER", "BEACH", "CAVE", "MINES", "MOB", "PIXEL", "BLOCK", "MINER", "CRAFT",
+# ----- MC True or False (Rapid Fire Quiz) -----
+MC_TRUE_FALSE = [
+    ("Creepers explode when they get close to a player.", True, "Creepers silently approach and explode within about 3 blocks."),
+    ("Diamonds can be found in the Nether.", False, "Diamonds only generate in the Overworld — Nether has Netherite scraps instead."),
+    ("Endermen take damage from water.", True, "Water and rain hurt Endermen, which is why they teleport away."),
+    ("The Warden is attracted to sound and vibrations.", True, "Sculk sensors and vibrations guide the Warden to you — sneak to stay safe."),
+    ("You can sleep in a bed in the Nether.", False, "Beds explode when used in the Nether or the End."),
+    ("A Totem of Undying can save you from death once.", True, "It activates automatically when held and restores health."),
+    ("Golden apples can be crafted with gold ingots.", True, "8 gold ingots + 1 apple makes a Golden Apple."),
+    ("Ghasts are passive mobs that never attack.", False, "Ghasts shoot explosive fireballs at players."),
+    ("Netherite gear is stronger than diamond gear.", True, "Netherite has more durability, knockback resistance and doesn't burn in lava."),
+    ("Villagers can be cured from Zombie Villagers for better trades.", True, "Curing gives permanent discounts on trades."),
+    ("Blazes drop Blaze Rods when defeated.", True, "Blaze Rods are needed for brewing stands and Eyes of Ender."),
+    ("You can breathe underwater forever with a Respiration helmet.", False, "Respiration only extends breathing time — you still need water breathing."),
+    ("Piglins are attracted to gold ingots.", True, "They barter with gold ingots for various items."),
+    ("Elytra can be enchanted with Unbreaking and Mending.", True, "Both work on Elytra to extend flight life."),
+    ("Axolotls can help you fight underwater mobs.", True, "They attack hostile aquatic mobs and grant regeneration when you help them."),
+    ("The Ender Dragon can be respawned after defeating it.", True, "Place 4 End Crystals on the portal to summon it again."),
+    ("Redstone torches give power when placed on walls.", True, "They can invert redstone signals and power adjacent blocks."),
+    ("Cats scare Creepers away.", True, "Creepers avoid both cats and ocelots."),
+    ("Beacon beams can be seen from very far away.", True, "The beacon beam goes high into the sky and helps with navigation."),
+    ("Milk can remove the Wither effect.", True, "Drinking milk clears all status effects, including poison and wither."),
+    ("Skeletons burn in sunlight.", True, "They catch fire during the day unless they are in shade or water."),
+    ("Anvils never break, no matter how many times you use them.", False, "Anvils have a chance to degrade and eventually break."),
+    ("Shulker boxes keep their items when broken.", True, "They drop themselves with all contents intact."),
+    ("Bees can pollinate crops and help them grow.", True, "Bees pollinate flowers and crops as they fly around."),
+    ("Enchanting requires XP levels and Lapis Lazuli.", True, "Both are consumed when enchanting an item."),
+    ("The Ender Dragon drops a Dragon Egg after the fight.", True, "A Dragon Egg appears on the exit portal after defeating it."),
+    ("Drowned can drop Tridents.", True, "Some Drowned spawn holding tridents and drop them."),
+    ("Hoppers can pull items from chests above them.", True, "Hoppers pull from containers above and push into containers they point to."),
+    ("Lava and water make cobblestone when they meet.", True, "Flowing water touching flowing lava creates cobblestone."),
+    ("Creepers can be tamed with gunpowder.", False, "Creepers cannot be tamed — you can only keep them away with cats."),
+    ("Wolves can be tamed with bones.", True, "Tamed wolves become dogs and protect you from mobs."),
+    ("The Nether has no sky and no day-night cycle.", True, "There is no sun or moon in the Nether — it is always dim."),
+    ("Mending repairs items using XP orbs.", True, "Collected XP orbs repair the enchanted item instead of adding to your level."),
+    ("Cobblestone can be smelted into stone.", True, "Putting cobblestone in a furnace gives you smooth stone."),
+    ("Spider Jockeys are Skeletons riding Spiders.", True, "A rare spawn where a Skeleton rides a Spider."),
 ]
-BLOCKLE_WORDS = [w for w in BLOCKLE_WORDS if len(w) == 5 and w.isalpha()]
 
 
-def _blockle_root() -> dict:
-    d = STATE.setdefault("blockle", {})
-    if not isinstance(d, dict):
-        d = {}
-        STATE["blockle"] = d
-    d.setdefault("games", {})
-    d.setdefault("stats", {})
-    return d
-
-
-def _blockle_day() -> str:
-    return datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d")
-
-
-def _blockle_daily_word(day: str) -> str:
-    rng = random.Random("blockle-" + day)
-    return rng.choice(BLOCKLE_WORDS)
-
-
-def _blockle_feedback(guess: str, answer: str):
-    guess = guess.upper()
-    answer = answer.upper()
-    res = ["⬛"] * 5
-    counts = {}
-    for i, ch in enumerate(answer):
-        if guess[i] == ch:
-            res[i] = "🟩"
-        else:
-            counts[ch] = counts.get(ch, 0) + 1
-    for i, ch in enumerate(guess):
-        if res[i] == "🟩":
-            continue
-        if counts.get(ch, 0) > 0:
-            res[i] = "🟨"
-            counts[ch] -= 1
-    return res, guess
-
-
-def _blockle_user_stats(uid: str) -> dict:
-    st = _blockle_root()["stats"].get(uid) or {}
-    return {
-        "played": int(st.get("played", 0)),
-        "wins": int(st.get("wins", 0)),
-        "streak": int(st.get("streak", 0)),
-        "best": int(st.get("best", 0)),
-        "last_day": st.get("last_day", ""),
-    }
-
-
-def _blockle_game_for(user_id, day: str | None = None):
-    day = day or _blockle_day()
-    root = _blockle_root()
-    uid = str(user_id)
-    game = root["games"].get(uid)
-    if not isinstance(game, dict) or game.get("day") != day:
-        game = {
-            "day": day,
-            "word": _blockle_daily_word(day),
-            "guesses": [],
-            "done": False,
-            "won": False,
-        }
-        root["games"][uid] = game
-        # keep only today's games to avoid bloat
-        for k in list(root["games"].keys()):
-            if root["games"][k].get("day") != day:
-                root["games"].pop(k, None)
-        save_state(STATE)
-    return game
-
-
-def _blockle_embed(guild, user, game: dict) -> discord.Embed:
-    E = lambda n, d: _inv_emoji(guild, n, d)
-    word = game["word"]
-    guesses = game.get("guesses") or []
-    lines = []
-    for g in guesses:
-        if isinstance(g, dict):
-            guess = g.get("guess", "")
-            fb = g.get("fb") or []
-        else:
-            guess = str(g)
-            fb, _ = _blockle_feedback(guess, word)
-        lines.append("".join(fb) + f"  **{guess.upper()}**")
-    for _ in range(6 - len(lines)):
-        lines.append("⬛⬛⬛⬛⬛  `_ _ _ _ _`")
-    done = bool(game.get("done"))
-    won = bool(game.get("won"))
-    if done:
-        status = f"{E('al_party', '🎉')} **Solved!** Word tha **{word}**" if won else f"💀 **Game Over** — Word tha **{word}**"
-    else:
-        status = f"Guess karo — **{6 - len(guesses)} tries left**\n🟩 Right spot • 🟨 Wrong spot • ⬛ Not in word"
-    emb = discord.Embed(
-        title=f"🧩 𝐁𝐋𝐎𝐂𝐊𝐋𝐄 — 𝐃𝐀𝐈𝐋𝐘 𝐖𝐎𝐑𝐃",
-        description=(
-            f"**{user.display_name}** • Daily Minecraft Wordle\n\n"
-            + "\n".join(lines) + "\n\n"
-            + status
-        ),
-        color=0x22C55E if won else (0x64748B if done else 0x2F7CF6),
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
-    )
-    emb.set_author(name=f"Blockle • {_blockle_day()}", icon_url=user.display_avatar.url)
-    emb.set_thumbnail(url=user.display_avatar.url)
-    st = _blockle_user_stats(str(user.id))
-    emb.add_field(name="Played", value=f"`{st['played']}`", inline=True)
-    emb.add_field(name="Wins", value=f"`{st['wins']}`", inline=True)
-    emb.add_field(name="Streak", value=f"🔥 `{st['streak']}`", inline=True)
-    emb.add_field(name="Best Streak", value=f"🏆 `{st['best']}`", inline=True)
-    if not done:
-        # avoid leaking word in footer/hints
-        emb.add_field(name="Reward", value="Win = **+25 XP** (kam tries = zyada bonus)", inline=True)
-    emb.set_footer(text=_clean_footer(guild, "Blockle • Resets midnight IST"))
-    return emb
-
-
-def _blockle_process_guess(guild, user, game: dict, word_raw: str):
-    """Validate + apply a Blockle guess. Returns (ok, message, emb, xp, done, won)."""
-    guess = (word_raw or "").strip().upper()
-    if game.get("done"):
-        return False, "Aaj ka Blockle already khatam ho chuka hai — kal wapas aao!", None, 0, True, bool(game.get("won"))
-    if len(guess) != 5 or not guess.isalpha():
-        return False, "❌ Sirf **5 letters** ka valid word daalo (A-Z).", None, 0, False, False
-    guesses = game.setdefault("guesses", [])
-    if len(guesses) >= 6:
-        game["done"] = True
-        save_state(STATE)
-        return False, "Attempts khatam ho gaye.", _blockle_embed(guild, user, game), 0, True, False
-    fb, guess = _blockle_feedback(guess, game["word"])
-    guesses.append({"guess": guess, "fb": fb})
-    won = guess == game["word"]
-    done = won or len(guesses) >= 6
-    xp = 0
-    if done:
-        game["done"] = True
-        game["won"] = won
-        root = _blockle_root()
-        st = root["stats"].setdefault(str(user.id), {})
-        today = _blockle_day()
-        yesterday = (datetime.datetime.now(IST_TZ) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-        st["played"] = int(st.get("played", 0)) + 1
-        played_yesterday = st.get("last_day") in (today, yesterday)
-        if won:
-            st["wins"] = int(st.get("wins", 0)) + 1
-            st["streak"] = (int(st.get("streak", 0)) + 1) if played_yesterday else 1
-            st["best"] = max(int(st.get("best", 0)), int(st["streak"]))
-            base = 25
-            bonus = max(0, 6 - len(guesses)) * 4
-            xp = base + bonus
-        else:
-            st["streak"] = 0
-            xp = 0
-        st["last_day"] = today
-    save_state(STATE)
-    emb = _blockle_embed(guild, user, game)
-    if done:
-        if won:
-            msg = f"🎉 Sahi jawab! **+{xp} XP** mila. Kal naya word aayega {_inv_emoji(guild, 'heart_rainbow', '💖')}"
-        else:
-            msg = f"💀 Attempts khatam — word tha **{game['word']}**. Kal phir try karo!"
-    else:
-        msg = f"✅ Guess locked! **{6 - len(guesses)} tries left**."
-    return True, msg, emb, xp, done, won
-
-
-class BlockleGuessModal(discord.ui.Modal, title="Blockle — Guess the Word"):
-    def __init__(self, view, guild, user):
-        super().__init__(timeout=120)
-        self.view_ref = view
+class MCTrueFalseView(discord.ui.View):
+    def __init__(self, guild, channel, user, questions):
+        super().__init__(timeout=180)
         self.guild = guild
+        self.channel = channel
         self.user = user
-        self.word_input = discord.ui.TextInput(
-            label="5-letter Minecraft word",
-            placeholder="e.g. STONE",
-            min_length=5,
-            max_length=5,
-            required=True,
-        )
-        self.add_item(self.word_input)
+        self.questions = questions
+        self.index = 0
+        self.score = 0
+        self.answered = False
+        self.message = None
+        self._xp_awarded = False
+        self._build_question_buttons()
 
-    async def on_submit(self, interaction: discord.Interaction):
-        game = _blockle_game_for(interaction.user.id)
-        ok, msg, emb, xp, done, won = _blockle_process_guess(
-            self.guild, interaction.user, game, str(self.word_input.value)
+    def _build_question_buttons(self):
+        self.clear_items()
+        self.answered = False
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        true_btn = discord.ui.Button(label="True", style=discord.ButtonStyle.success)
+        tp = _inv_partial(self.guild, "a_verified")
+        if tp is not None:
+            true_btn.emoji = tp
+        false_btn = discord.ui.Button(label="False", style=discord.ButtonStyle.danger)
+        fp = _inv_partial(self.guild, "al_deny") or _inv_partial(self.guild, "ttt_x")
+        if fp is not None:
+            false_btn.emoji = fp
+        true_btn.callback = self._make_answer_cb(True)
+        false_btn.callback = self._make_answer_cb(False)
+        self.add_item(true_btn)
+        self.add_item(false_btn)
+
+    def _build_next_button(self):
+        self.clear_items()
+        last = self.index >= len(self.questions) - 1
+        btn = discord.ui.Button(
+            label="See Results" if last else "Next Question",
+            style=discord.ButtonStyle.primary,
         )
-        if emb is not None and self.view_ref.message is not None:
-            if done:
-                self.view_ref.guess_btn.disabled = True
+        em = _inv_partial(self.guild, "a_link") or _inv_partial(self.guild, "al_party")
+        if em is not None:
+            btn.emoji = em
+        btn.callback = self._next_cb
+        self.add_item(btn)
+
+    def _question_embed(self) -> discord.Embed:
+        statement, _, _ = self.questions[self.index]
+        total = len(self.questions)
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        emb = discord.Embed(
+            title=f"🧠 𝐌𝐂 𝐓𝐑𝐔𝐄 𝐎𝐑 𝐅𝐀𝐋𝐒𝐄  •  𝐐𝐔𝐄𝐒𝐓𝐈𝐎𝐍 {self.index + 1}/{total}",
+            description=f"**{statement}**\n\n> ✅ **True**   or   ❌ **False** — choose wisely!",
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Minecraft Quiz", icon_url=_ai_brand_icon())
+        emb.set_thumbnail(url=self.user.display_avatar.url)
+        emb.add_field(name="Score", value=f"⭐ `{self.score}/{self.index}`", inline=True)
+        emb.add_field(name="Reward", value="`+6 XP` per correct • `+10 XP` bonus for 5/5", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "True or False • Rapid Fire"))
+        return emb
+
+    def _make_answer_cb(self, pick: bool):
+        async def _cb(interaction: discord.Interaction):
+            if interaction.user.id != self.user.id:
+                await interaction.response.send_message(
+                    f"Only {self.user.mention} can answer this quiz. Start your own with `/truefalse`!",
+                    ephemeral=True,
+                )
+                return
+            if self.answered:
+                await interaction.response.send_message("This question has already been answered.", ephemeral=True)
+                return
+            self.answered = True
+            statement, correct_answer, explanation = self.questions[self.index]
+            is_correct = (pick == correct_answer)
+            if is_correct:
+                self.score += 1
+            total = len(self.questions)
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            for item in self.children:
+                if isinstance(item, discord.ui.Button):
+                    item.disabled = True
+                    if item.label == "True":
+                        if correct_answer is True:
+                            item.style = discord.ButtonStyle.success
+                        elif pick is True:
+                            item.style = discord.ButtonStyle.danger
+                    elif item.label == "False":
+                        if correct_answer is False:
+                            item.style = discord.ButtonStyle.success
+                        elif pick is False:
+                            item.style = discord.ButtonStyle.danger
+            verdict = f"{E('a_verified', '✅')} **Correct!**" if is_correct else f"❌ **Incorrect!**"
+            answer_txt = "✅ True" if correct_answer else "❌ False"
+            picked_txt = "True" if pick else "False"
+            emb = discord.Embed(
+                title=f"🧠 𝐌𝐂 𝐓𝐑𝐔𝐄 𝐎𝐑 𝐅𝐀𝐋𝐒𝐄  •  𝐐𝐔𝐄𝐒𝐓𝐈𝐎𝐍 {self.index + 1}/{total}",
+                description=(
+                    f"**{statement}**\n\n"
+                    f"{verdict}  •  You picked **{picked_txt}**\n"
+                    f"**Correct answer:** {answer_txt}\n\n"
+                    f"> 💡 {explanation}"
+                ),
+                color=0x22C55E if is_correct else 0xEF4444,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="MCXSUPERX • Minecraft Quiz", icon_url=_ai_brand_icon())
+            emb.set_thumbnail(url=self.user.display_avatar.url)
+            emb.add_field(name="Score", value=f"⭐ `{self.score}/{self.index + 1}`", inline=True)
+            emb.add_field(name="Result", value="`+6 XP` earned" if is_correct else "`+0 XP`", inline=True)
+            emb.set_footer(text=_clean_footer(self.guild, "True or False • Rapid Fire"))
+            self._build_next_button()
             try:
-                await self.view_ref.message.edit(embed=emb, view=self.view_ref)
+                await interaction.response.edit_message(embed=emb, view=self)
             except Exception:
                 pass
-        if ok and xp > 0:
-            await _award_xp(interaction.user, xp, interaction.channel)
-        await interaction.response.send_message(msg, ephemeral=True)
+        return _cb
 
-
-class BlockleView(discord.ui.View):
-    def __init__(self, guild, user):
-        super().__init__(timeout=900)
-        self.guild = guild
-        self.user = user
-        self.message = None
-        E = lambda n: _inv_partial(guild, n)
-        self.guess_btn = discord.ui.Button(label="Guess Word", style=discord.ButtonStyle.success)
-        em = E("a_link") or E("a_verified")
-        if em is not None:
-            self.guess_btn.emoji = em
-        self.guess_btn.callback = self._open_modal
-        self.add_item(self.guess_btn)
-
-    async def _open_modal(self, interaction: discord.Interaction):
+    async def _next_cb(self, interaction: discord.Interaction):
         if interaction.user.id != self.user.id:
-            await interaction.response.send_message(
-                f"❌ Ye Blockle board {self.user.mention} ka hai — apna `/blockle` chalao!",
-                ephemeral=True,
-            )
+            await interaction.response.send_message("Only the quiz host can continue.", ephemeral=True)
             return
-        game = _blockle_game_for(interaction.user.id)
-        if game.get("done"):
-            await interaction.response.send_message("Aaj ka Blockle khatam! Kal naya word aayega.", ephemeral=True)
+        self.index += 1
+        total = len(self.questions)
+        if self.index >= total:
+            await interaction.response.edit_message(embed=self._final_embed(), view=self)
+            if not self._xp_awarded:
+                self._xp_awarded = True
+                xp = self.score * 6 + (10 if self.score == total else 0)
+                if xp > 0:
+                    await _award_xp(self.user, xp, self.channel)
             return
-        await interaction.response.send_modal(BlockleGuessModal(self, self.guild, self.user))
+        self._build_question_buttons()
+        try:
+            await interaction.response.edit_message(embed=self._question_embed(), view=self)
+        except Exception:
+            pass
+
+    def _final_embed(self) -> discord.Embed:
+        total = len(self.questions)
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        xp = self.score * 6 + (10 if self.score == total else 0)
+        if self.score == total:
+            title = f"{E('al_party', '🎉')} 𝐏𝐄𝐑𝐅𝐄𝐂𝐓 𝐒𝐂𝐎𝐑𝐄!"
+            color = 0xFACC15
+            comment = "Flawless! You know Minecraft inside out."
+        elif self.score >= total - 2:
+            title = f"{E('a_verified', '✅')} 𝐐𝐔𝐈𝐙 𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄"
+            color = 0x22C55E
+            comment = "Great job! Just a couple short of perfection."
+        else:
+            title = "📘 𝐐𝐔𝐈𝐙 𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄"
+            color = 0x64748B
+            comment = "Solid effort! Play again to sharpen your Minecraft knowledge."
+        emb = discord.Embed(
+            title=title,
+            description=(
+                f"**Final Score:** `{self.score}/{total}`\n"
+                f"**XP Earned:** `+{xp} XP`\n\n"
+                f"> {comment}"
+            ),
+            color=color,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Minecraft Quiz", icon_url=_ai_brand_icon())
+        emb.set_thumbnail(url=self.user.display_avatar.url)
+        emb.set_footer(text=_clean_footer(self.guild, "True or False • Thanks for playing"))
+        return emb
+
+    async def on_timeout(self):
+        if self._xp_awarded:
+            return
+        self._xp_awarded = True
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        if self.message is not None and not self.message.flags.ephemeral:
+            try:
+                emb = discord.Embed(
+                    title="⌛ 𝐐𝐔𝐈𝐙 𝐓𝐈𝐌𝐄𝐃 𝐎𝐔𝐓",
+                    description="No answer was submitted in time — this quiz has expired.\nStart a new one with `/truefalse`.",
+                    color=0x64748B,
+                )
+                emb.set_footer(text=_clean_footer(self.guild, "True or False"))
+                await self.message.edit(embed=emb, view=self)
+            except Exception:
+                pass
 
 
-@app_commands.command(name="blockle", description="Daily Minecraft Wordle — 5 letter word guess karo!")
-async def blockle_cmd(interaction: discord.Interaction):
+@app_commands.command(name="truefalse", description="Rapid-fire Minecraft True or False quiz — 5 questions, earn XP")
+async def truefalse_cmd(interaction: discord.Interaction):
     guild = interaction.guild
     if guild is None:
-        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        await interaction.response.send_message("This command can only be used inside a server.", ephemeral=True)
         return
     user = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
     if user is None:
-        await interaction.response.send_message("Member nahi mila.", ephemeral=True)
+        await interaction.response.send_message("Could not find your member profile.", ephemeral=True)
         return
-    game = _blockle_game_for(user.id)
-    emb = _blockle_embed(guild, user, game)
-    done = bool(game.get("done"))
-    view = BlockleView(guild, user)
-    if done:
-        view.guess_btn.disabled = True
+    questions = random.sample(MC_TRUE_FALSE, k=min(5, len(MC_TRUE_FALSE)))
+    view = MCTrueFalseView(guild, interaction.channel, user, questions)
     try:
-        await interaction.response.send_message(embed=emb, view=view, ephemeral=False)
+        await interaction.response.send_message(embed=view._question_embed(), view=view)
         view.message = await interaction.original_response()
     except Exception as e:
-        print(f"[!] blockle failed: {e}", flush=True)
+        print(f"[!] truefalse failed: {e}", flush=True)
 
 
 # ----- Reaction Race -----
@@ -5151,7 +5137,7 @@ def create_bot(privileged: bool):
     tree.add_command(LevelGroup())
     tree.add_command(TicketGroup())
     tree.add_command(mcguess_cmd)
-    tree.add_command(blockle_cmd)
+    tree.add_command(truefalse_cmd)
     tree.add_command(reactionrace_cmd)
     tree.add_command(tictactoe_cmd)
 
