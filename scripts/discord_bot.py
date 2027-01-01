@@ -2040,7 +2040,7 @@ def create_bot(privileged: bool):
             await client.change_presence(
                 activity=discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="over MCXSUPERX • /ai • /ping • McxBot by RockSky1",
+                    name="Over McxSuper Server",
                 ),
                 status=discord.Status.online,
             )

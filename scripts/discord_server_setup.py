@@ -651,13 +651,12 @@ def build_starter_messages(E: dict) -> list:
 def update_bot_profile(api: DiscordAPI):
     """Set the bot's profile bio/description with credit to RockSky1."""
     bio = (
-        "🤖⛏️ MCXSUPERX Community Bot 💎\n\n"
-        "🎬 Minecraft videos, streams & memes!\n"
-        "⛏️ SMP • Builds 🏗️ • Seeds 🌱 • Clips 📹\n"
-        "🛡️ Moderation • AutoMod • Roles • Channels\n"
-        "🎉 Keeping the server safe, fun & spam-free!\n\n"
-        "🔗 https://www.youtube.com/@MCxSUPERx-1M\n"
-        "💚 Made by RockSky1 ✨"
+        "<a:a_verified:1588154623003336785> MCXSUPERX Community Bot\n\n"
+        "Minecraft videos, streams & memes\n"
+        "SMP • Builds • Seeds • Clips\n"
+        "Moderation • AutoMod • Roles • Channels\n\n"
+        "<a:a_link:1588154630397894660> https://www.youtube.com/@MCxSUPERx-1M\n"
+        "<a:heart_rainbow:1588136540884963359> Made by RockSky1"
     )
     try:
         api.request("PATCH", "/applications/@me", {"description": bio})
