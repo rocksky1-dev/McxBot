@@ -1258,6 +1258,12 @@ async def _handle_boost(guild, member):
 
 
 _YT_ID_CACHE: dict[str, str] = {}
+# Hardcoded MCXSUPERX channels (no env needed):
+# @MCxSUPERx-1M -> UCRGEU7QON08XlXBQUk8d8Jw | @mcxsuperx -> UCBb-f13stcjvYGyTLEJASyw
+_YT_HARDCODED_CHANNELS = (
+    "UCRGEU7QON08XlXBQUk8d8Jw",
+    "UCBb-f13stcjvYGyTLEJASyw",
+)
 _YT_WATCHED_CHANNELS: set[str] = set()
 _YT_PRIMARY_CHANNEL: str = ""
 _YT_PROCESS_LOCK: Optional[asyncio.Lock] = None
@@ -1290,14 +1296,17 @@ _YT_HYPE_LINES = (
 
 
 def _yt_sources() -> list[str]:
+    # Both channels are ALWAYS watched (hardcoded). Extra channels can still be added via env.
+    items = list(_YT_HARDCODED_CHANNELS)
     raw = (os.environ.get("YOUTUBE_CHANNELS") or "").strip()
     if raw:
-        items = [x.strip() for x in raw.split(",") if x.strip()]
-    else:
-        items = list(_YT_YTDLP_HANDLES)
+        for x in raw.split(","):
+            x = x.strip()
+            if x and x not in items:
+                items.append(x)
     env_id = (os.environ.get("YOUTUBE_CHANNEL_ID") or "").strip()
     if env_id and env_id not in items:
-        items.insert(0, env_id)
+        items.append(env_id)
     return items
 
 
@@ -1427,6 +1436,8 @@ async def _yt_process_channel_videos(client, cid: str, videos: list[dict]) -> No
             return
         state = STATE
         store = state.setdefault("yt_last_video_ids", {})
+        posted_store = state.setdefault("yt_posted_video_ids", {})
+        posted = posted_store.setdefault(cid, [])
         last_id = str(store.get(cid) or "")
         if not last_id and _YT_PRIMARY_CHANNEL and cid == _YT_PRIMARY_CHANNEL:
             last_id = str(state.get("yt_last_video_id") or "")
@@ -1434,6 +1445,10 @@ async def _yt_process_channel_videos(client, cid: str, videos: list[dict]) -> No
             store[cid] = videos[0]["id"]
             if not _YT_PRIMARY_CHANNEL or cid == _YT_PRIMARY_CHANNEL:
                 state["yt_last_video_id"] = videos[0]["id"]
+            latest_id = str(videos[0].get("id"))
+            if latest_id not in posted:
+                posted.append(latest_id)
+                del posted[:-50]
             save_state(state)
             print(f"[YT] Baseline set for {cid}: {videos[0]['id']}", flush=True)
             return
@@ -1447,10 +1462,19 @@ async def _yt_process_channel_videos(client, cid: str, videos: list[dict]) -> No
         if not new_videos:
             return
         video = new_videos[0]  # ONLY the newest upload — prevents random/old backlog spam
-        if not _yt_is_fresh(video, 24.0):
+        vid_id = str(video.get("id"))
+        if vid_id in posted:
             store[cid] = videos[0]["id"]
             save_state(state)
-            print(f"[YT] Skipped old backlog video for {cid}: {video.get('id')} ({video.get('published')})", flush=True)
+            print(f"[YT] Duplicate skipped for {cid}: {vid_id}", flush=True)
+            return
+        if not _yt_is_fresh(video, 24.0):
+            store[cid] = videos[0]["id"]
+            if vid_id not in posted:
+                posted.append(vid_id)
+                del posted[:-50]
+            save_state(state)
+            print(f"[YT] Skipped old backlog video for {cid}: {vid_id} ({video.get('published')})", flush=True)
             return
         channel = _find_new_videos_channel(guild)
         if channel is None:
@@ -1464,6 +1488,9 @@ async def _yt_process_channel_videos(client, cid: str, videos: list[dict]) -> No
         store[cid] = videos[0]["id"]
         if not _YT_PRIMARY_CHANNEL or cid == _YT_PRIMARY_CHANNEL:
             state["yt_last_video_id"] = videos[0]["id"]
+        if vid_id not in posted:
+            posted.append(vid_id)
+            del posted[:-50]
         save_state(state)
 
 
@@ -1654,9 +1681,9 @@ async def _send_yt_notification(guild, channel, video):
 async def _yt_video_notifier(client):
     """Instant YouTube notifier: WebSub push + fast RSS fallback poll."""
     global _YT_PRIMARY_CHANNEL
-    interval = max(20, int(os.environ.get("YOUTUBE_POLL_SECONDS", "45")))
+    interval = max(30, int(os.environ.get("YOUTUBE_POLL_SECONDS", "30")))
     await client.wait_until_ready()
-    await asyncio.sleep(5)
+    await asyncio.sleep(1)
     channels_to_watch: list[str] = []
     for src in _yt_sources():
         cid = await _resolve_yt_source(src)
