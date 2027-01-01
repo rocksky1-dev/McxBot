@@ -2805,6 +2805,104 @@ class LevelLeaderboardView(discord.ui.View):
         await interaction.response.edit_message(embed=self.pages[self.index], view=self)
 
 
+def _xp_progress_bar(xp_in: int, need: int, width: int = 12):
+    pct = max(0.0, min(1.0, (xp_in / need) if need else 0.0))
+    filled = int(round(pct * width))
+    return "█" * filled + "░" * (width - filled), int(round(pct * 100))
+
+
+def _xp_sorted_rows(guild) -> list:
+    root = _level_root()
+    rows = []
+    for uid, rec in root["users"].items():
+        xp = int(rec.get("xp", 0))
+        member = guild.get_member(int(uid)) if str(uid).isdigit() else None
+        if xp <= 0 and member is None:
+            continue
+        lvl, xp_in, need = _level_from_xp(xp)
+        rows.append({
+            "member": member, "uid": str(uid), "xp": xp,
+            "level": lvl, "xp_in": xp_in, "need": need,
+            "messages": int(rec.get("messages", 0)),
+        })
+    rows.sort(key=lambda r: (-r["xp"], r["uid"]))
+    return rows
+
+
+def _xplb_embed(guild, caller, rows: list | None = None) -> discord.Embed:
+    if rows is None:
+        rows = _xp_sorted_rows(guild)
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    top_ic = E("inv_top", "🏆")
+    active_ic = E("inv_active", "🔥")
+    if not rows:
+        emb = discord.Embed(
+            title=f"{top_ic} 𝐗𝐏 𝐋𝐄𝐀𝐃𝐄𝐑𝐁𝐎𝐀𝐑𝐃",
+            description="No XP has been earned yet.\nChat in the server to start gaining XP!",
+            color=0x2F7CF6,
+        )
+        emb.set_footer(text=_clean_footer(guild, "Top 10 Leaderboard"))
+        return emb
+
+    top = rows[:10]
+    caller_id = str(getattr(caller, "id", ""))
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = []
+    caller_rank = None
+    caller_row = None
+    for i, r in enumerate(rows):
+        if r["uid"] == caller_id:
+            caller_rank = i + 1
+            caller_row = r
+            break
+    for i, r in enumerate(top):
+        medal = medals.get(i, f"`#{i + 1}`")
+        who = r["member"].mention if r["member"] is not None else f"<@{r['uid']}>"
+        bar, pct = _xp_progress_bar(r["xp_in"], r["need"], 10)
+        you = "  **◀ YOU**" if r["uid"] == caller_id else ""
+        lines.append(
+            f"{medal} {who} — **Level {r['level']}**{you}\n"
+            f"　`{r['xp']:,} XP` • `{bar}` **{pct}%**"
+        )
+    desc = "\n".join(lines)
+    if caller_rank is not None and caller_rank > 10 and caller_row is not None:
+        bar, pct = _xp_progress_bar(caller_row["xp_in"], caller_row["need"], 10)
+        who = caller_row["member"].mention if caller_row["member"] is not None else f"<@{caller_row['uid']}>"
+        desc += (
+            "\n\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            f"{active_ic} **𝐘𝐎𝐔𝐑 𝐑𝐀𝐍𝐊**\n"
+            f"`#{caller_rank}` {who} — **Level {caller_row['level']}**\n"
+            f"　`{caller_row['xp']:,} XP` • `{bar}` **{pct}%** to Level {caller_row['level'] + 1}"
+        )
+    emb = discord.Embed(
+        title=f"{top_ic} 𝐗𝐏 𝐋𝐄𝐀𝐃𝐄𝐑𝐁𝐎𝐀𝐑𝐃 — 𝐓𝐎𝐏 𝟏𝟎",
+        description=desc[:4000],
+        color=0xFACC15,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_author(name="MCXSUPERX • XP System", icon_url=_ai_brand_icon())
+    if caller is not None:
+        try:
+            emb.set_thumbnail(url=caller.display_avatar.url)
+        except Exception:
+            pass
+        if caller_rank is not None and caller_rank > 10 and caller_row is not None:
+            emb.set_footer(
+                text=f"Your Rank: #{caller_rank} • Level {caller_row['level']} • {caller_row['xp']:,} XP",
+                icon_url=caller.display_avatar.url,
+            )
+        elif caller_rank is not None:
+            emb.set_footer(
+                text=f"You are in the Top 10 — Rank #{caller_rank} • {caller_row['xp']:,} XP",
+                icon_url=caller.display_avatar.url,
+            )
+        else:
+            emb.set_footer(text=_clean_footer(guild, "Ranked by total XP"))
+    else:
+        emb.set_footer(text=_clean_footer(guild, "Ranked by total XP"))
+    return emb
+
+
 class LevelGroup(app_commands.Group):
     def __init__(self):
         super().__init__(name="level", description="XP Level system — leaderboard aur manage")
@@ -5236,6 +5334,77 @@ def create_bot(privileged: bool):
     tree.add_command(reactionrace_cmd)
     tree.add_command(tictactoe_cmd)
     tree.add_command(SlowmodeGroup())
+
+    @tree.command(name="xp", description="Show a member's XP, level and rank")
+    @app_commands.describe(user="Member whose XP to view (optional)")
+    async def xp_command(interaction: discord.Interaction, user: discord.Member = None):
+        await interaction.response.defer()
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("This command can only be used inside a server.", ephemeral=True)
+            return
+        member = user or (interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id))
+        if member is None:
+            await interaction.followup.send("Could not find this member.", ephemeral=True)
+            return
+        uid = str(member.id)
+        stats = _level_user_stats(uid)
+        lvl, xp_in, need = _level_from_xp(stats["xp"])
+        rank, total = _level_rank(guild, uid)
+        bar, pct = _xp_progress_bar(xp_in, need, 14)
+        E = lambda n, d: _inv_emoji(guild, n, d)
+        avatar_bytes = await _fetch_avatar_bytes(member.display_avatar.url)
+        try:
+            card = await asyncio.to_thread(
+                _build_rank_card, member.display_name, avatar_bytes, lvl, xp_in, need,
+                rank, total, stats["messages"],
+            )
+            file = discord.File(card, filename="rank.png")
+            emb = discord.Embed(
+                title=f"{E('inv_top', '🏆')} 𝐗𝐏 𝐏𝐑𝐎𝐅𝐈𝐋𝐄",
+                description=(
+                    f"**{member.mention}**\n\n"
+                    f"{E('inv_active', '🔥')} **Level** `{lvl}`  •  **Rank** `#{rank}` / `{total}`\n"
+                    f"✨ **Total XP** `{stats['xp']:,}`  •  **Messages** `{stats['messages']:,}`\n"
+                    f"`{bar}` **{pct}%** — `{xp_in:,}/{need:,}` XP to Level {lvl + 1}"
+                ),
+                color=0x2F7CF6,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="MCXSUPERX • XP System", icon_url=member.display_avatar.url)
+            emb.set_image(url="attachment://rank.png")
+            emb.set_footer(text=_clean_footer(guild, f"Requested by {interaction.user.display_name}"))
+            await interaction.followup.send(embed=emb, file=file)
+        except Exception as e:
+            print(f"[!] xp card failed: {e}", flush=True)
+            emb = discord.Embed(
+                title=f"{E('inv_top', '🏆')} 𝐗𝐏 𝐏𝐑𝐎𝐅𝐈𝐋𝐄",
+                description=(
+                    f"**{member.mention}**\n\n"
+                    f"🔥 **Level** `{lvl}`  •  **Rank** `#{rank}` / `{total}`\n"
+                    f"✨ **Total XP** `{stats['xp']:,}`\n"
+                    f"`{bar}` **{pct}%** — `{xp_in:,}/{need:,}` XP to Level {lvl + 1}"
+                ),
+                color=0x2F7CF6,
+            )
+            emb.set_thumbnail(url=member.display_avatar.url)
+            emb.set_footer(text=_clean_footer(guild, "XP System"))
+            await interaction.followup.send(embed=emb)
+
+    @tree.command(name="xplb", description="Top 10 XP leaderboard with your own rank")
+    async def xplb_command(interaction: discord.Interaction):
+        await interaction.response.defer()
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("This command can only be used inside a server.", ephemeral=True)
+            return
+        caller = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+        try:
+            emb = _xplb_embed(guild, caller)
+            await interaction.followup.send(embed=emb)
+        except Exception as e:
+            print(f"[!] xplb failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not load the XP leaderboard: {e}", ephemeral=True)
 
     @tree.command(name="rank", description="Apna ya kisi user ka XP rank card dekho")
     @app_commands.describe(user="Kis user ka rank dekhna hai (optional)")
