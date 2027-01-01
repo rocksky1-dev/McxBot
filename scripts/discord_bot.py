@@ -2383,40 +2383,79 @@ class MinecraftGroup(app_commands.Group):
         except Exception as e:
             await interaction.followup.send(f"❌ Server status fetch nahi hua: {e}", ephemeral=True)
             return
+        E = lambda n, d: _inv_emoji(guild, n, d)
+        link_ic = E("a_link", "🔗")
+        check_ic = E("a_verified", "✅")
+        bolt_ic = E("a_bolt", "⚡")
+        edition_txt = edition_val.title()
+        page_url = f"https://mcsrvstat.us/{'bedrock/' if edition_val == 'bedrock' else ''}server/{urllib.parse.quote(address)}"
+
+        def _server_view():
+            view = discord.ui.View()
+            copy_btn = discord.ui.Button(label="Copy IP", style=discord.ButtonStyle.secondary)
+            em = _inv_partial(guild, "a_link") or _inv_partial(guild, "inv_total")
+            if em is not None:
+                copy_btn.emoji = em
+            async def _copy_ip(inter: discord.Interaction):
+                await inter.response.send_message(
+                    f"📋 **Server IP copied:**\n```\n{address}\n```",
+                    ephemeral=True,
+                )
+            copy_btn.callback = _copy_ip
+            view.add_item(copy_btn)
+            view.add_item(discord.ui.Button(label="Server Page", style=discord.ButtonStyle.link, url=page_url))
+            return view
+
         if not data or not data.get("online"):
-            embed = discord.Embed(
-                title="🔴 Server Offline",
-                description=f"`{address}` ({edition_val.title()}) abhi offline hai ya reachable nahi hai.",
+            emb = discord.Embed(
+                title="🔴 𝐒𝐄𝐑𝐕𝐄𝐑 𝐎𝐅𝐅𝐋𝐈𝐍𝐄",
+                description=(
+                    f"**{address}** • `{edition_txt}`\n\n"
+                    "Server abhi offline hai ya reachable nahi hai.\n"
+                    f"{link_ic} Thodi der baad dobara check karo."
+                ),
                 color=0xEF4444,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
             )
-            embed.set_footer(text=_clean_footer(guild, "mcsrvstat.us"))
-            await interaction.followup.send(embed=embed)
+            emb.set_author(name="Minecraft Server Status", icon_url=_ai_brand_icon())
+            emb.set_footer(text=_clean_footer(guild, "mcsrvstat.us"))
+            await interaction.followup.send(embed=emb, view=_server_view())
             return
+
         players = data.get("players") or {}
-        online = players.get("online", 0)
-        maxp = players.get("max", 0)
-        version = data.get("version") or "Unknown"
+        online = int(players.get("online", 0) or 0)
+        maxp = int(players.get("max", 0) or 0)
+        version = str(data.get("version") or "Unknown")[:40]
         motd = ""
         try:
-            clean = ((data.get("motd") or {}).get("clean") or [])
-            motd = "\n".join(clean)[:200]
+            clean = [str(x).strip() for x in ((data.get("motd") or {}).get("clean") or []) if str(x).strip()]
+            motd = " • ".join(clean)[:140]
         except Exception:
-            pass
-        icon_file = None
-        embed = discord.Embed(
-            title="🟢 Server Online",
-            description=f"**{address}**",
+            motd = ""
+
+        pct = int((online / maxp) * 100) if maxp > 0 else 0
+        pct = max(0, min(100, pct))
+        filled = int(round(pct / 10))
+        bar = "█" * filled + "░" * (10 - filled)
+
+        lines = [f"**{address}** • `{edition_txt}`"]
+        if motd:
+            lines += ["", f"> {motd}"]
+        emb = discord.Embed(
+            title=f"🟢 𝐒𝐄𝐑𝐕𝐄𝐑 𝐎𝐍𝐋𝐈𝐍𝐄 {check_ic}",
+            description="\n".join(lines),
             color=0x22C55E,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
         )
-        embed.set_author(name=f"Minecraft Server Status • {edition_val.title()}")
-        embed.add_field(name="Players", value=f"`{online}/{maxp}`", inline=True)
-        embed.add_field(name="Version", value=f"`{version}`", inline=True)
-        embed.add_field(name="Edition", value=f"`{edition_val.title()}`", inline=True)
-        if data.get("hostname"):
-            embed.add_field(name="Hostname", value=f"`{str(data.get('hostname'))[:80]}`", inline=False)
-        if motd:
-            embed.add_field(name="MOTD", value=f"```{motd[:180]}```", inline=False)
+        emb.set_author(name="Minecraft Server Status", icon_url=_ai_brand_icon())
+        emb.add_field(
+            name=f"{bolt_ic} Players",
+            value=f"**{online}** / `{maxp}`\n`{bar}` **{pct}%**",
+            inline=True,
+        )
+        emb.add_field(name="⚙️ Version", value=f"`{version}`", inline=True)
+        emb.add_field(name="🎮 Edition", value=f"`{edition_txt}`", inline=True)
+        icon_file = None
         try:
             icon_b64 = data.get("icon")
             if isinstance(icon_b64, str) and icon_b64:
@@ -2424,14 +2463,15 @@ class MinecraftGroup(app_commands.Group):
                 raw = icon_b64.split(",", 1)[-1]
                 png = base64.b64decode(raw)
                 icon_file = discord.File(io.BytesIO(png), filename="server-icon.png")
-                embed.set_thumbnail(url="attachment://server-icon.png")
+                emb.set_thumbnail(url="attachment://server-icon.png")
         except Exception:
             icon_file = None
-        embed.set_footer(text=_clean_footer(guild, "mcsrvstat.us"))
+        emb.set_footer(text=_clean_footer(guild, "mcsrvstat.us • Live status"))
+        view = _server_view()
         if icon_file is not None:
-            await interaction.followup.send(embed=embed, file=icon_file)
+            await interaction.followup.send(embed=emb, file=icon_file, view=view)
         else:
-            await interaction.followup.send(embed=embed)
+            await interaction.followup.send(embed=emb, view=view)
 
 
 # ---------------------------------------------------------------------------
