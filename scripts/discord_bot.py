@@ -4198,6 +4198,763 @@ async def _state_backup_loop(client):
             print(f"[!] state backup failed: {e}", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Mini Games — MC Guess, Blockle, Reaction Race, Tic-Tac-Toe
+# ---------------------------------------------------------------------------
+async def _award_xp(member, amount: int, channel=None):
+    """Give XP from mini-games (no cooldown) and announce level-up in channel."""
+    try:
+        if member is None or getattr(member, "bot", False):
+            return
+        amount = max(0, int(amount))
+        if amount <= 0:
+            return
+        guild = getattr(member, "guild", None)
+        if guild is None:
+            return
+        root = _level_root()
+        uid = str(member.id)
+        rec = root["users"].setdefault(uid, {"xp": 0, "messages": 0, "last_xp": 0})
+        old_xp = int(rec.get("xp", 0))
+        old_level, _, _ = _level_from_xp(old_xp)
+        rec["xp"] = old_xp + amount
+        new_level, xp_in, need = _level_from_xp(rec["xp"])
+        save_state(STATE)
+        if new_level > old_level and channel is not None:
+            await _send_level_up(channel, member, new_level, xp_in, need)
+    except Exception as e:
+        print(f"[!] award xp failed: {e}", flush=True)
+
+
+MC_GUESS_ITEMS = [
+    ("Creeper", "💥", "Green silent mob jo paas aane par explode karta hai", "Mob"),
+    ("Diamond", "💎", "Sabse tough ore, best gear banane ke liye", "Item"),
+    ("Ender Pearl", "🔮", "Fling karke teleport karne ke liye use hota hai", "Item"),
+    ("Netherite", "🛡️", "Nether me milne wala strongest material", "Item"),
+    ("Zombie", "🧟", "Raat me spawn hone wala common mob", "Mob"),
+    ("Villager", "🧑‍🌾", "Emeralds se trading karta hai", "Mob"),
+    ("Obsidian", "🟪", "Water + lava se banta hai, Nether portal ke liye", "Block"),
+    ("TNT", "🧨", "Redstone se activate hote hi explode karta hai", "Block"),
+    ("Redstone", "🔴", "Circuits aur machines banane ke liye", "Item"),
+    ("Beacon", "🔆", "Nether star se banta hai aur buffs deta hai", "Block"),
+    ("Elytra", "🪽", "Chest slot me pehen kar glide karte hain", "Item"),
+    ("Trident", "🔱", "Drowned se drop hota hai, lightning bhi girata hai", "Item"),
+    ("Totem of Undying", "🧿", "Maut se ek baar bacha leta hai", "Item"),
+    ("Chest", "📦", "27 slots ka storage", "Block"),
+    ("Enchanting Table", "📖", "XP aur lapis se gear enchant karta hai", "Block"),
+    ("Enderman", "👁️", "Aankh dikhate hi teleport karta hai, pearl drop karta hai", "Mob"),
+    ("Blaze", "🔥", "Nether fortress me milta hai, blaze rods drop karta hai", "Mob"),
+    ("Ghast", "😭", "Fireballs phenkta hai aur crying sound karta hai", "Mob"),
+    ("Warden", "🦯", "Deep dark biome ka blind boss", "Mob"),
+    ("Axolotl", "🦎", "Paani me rehne wala cute amphibian", "Mob"),
+    ("Bee", "🐝", "Flowers se honey banati hai aur nest me rehti hai", "Mob"),
+    ("Golden Apple", "🍎", "Health aur absorption effect deta hai", "Item"),
+    ("Emerald", "🟢", "Villagers ki favourite currency", "Item"),
+    ("Compass", "🧭", "World spawn dhundhne me help karta hai", "Item"),
+    ("Crafting Table", "🛠️", "Tools aur items craft karne ke liye", "Block"),
+    ("Furnace", "🔥", "Ores aur food smelt karne ke liye", "Block"),
+    ("Anvil", "⚒️", "Items repair aur rename karne ke liye", "Block"),
+    ("Shulker Box", "📦", "Portable storage jo tootne par items nahi girata", "Block"),
+    ("Crossbow", "🏹", "Fireworks aur arrows shoot karne ke liye", "Item"),
+    ("Fishing Rod", "🎣", "Paani me fish aur treasure pakadne ke liye", "Item"),
+    ("Hopper", "🕳️", "Items ko ek container se doosre me kheenchta hai", "Block"),
+    ("Piston", "⚙️", "Blocks ko dhakka dekar hilata hai", "Block"),
+    ("Lava Bucket", "🪣", "Fire aur cobblestone generator ke liye", "Item"),
+    ("Water Bucket", "💧", "Farming aur fall damage bachane ke liye", "Item"),
+    ("Skeleton", "🏹", "Bow se arrows phekta hai, bones drop karta hai", "Mob"),
+    ("Spider", "🕷️", "String aur spider eyes drop karta hai", "Mob"),
+    ("Piglin", "🐷", "Gold dekhte hi excited ho jata hai", "Mob"),
+    ("Wolf", "🐺", "Bone se tame kar sakte ho, saath ladta hai", "Mob"),
+    ("Horse", "🐎", "Saddle lagakar fast travel ke liye", "Mob"),
+    ("Squid", "🦑", "Paani me ink sac drop karta hai", "Mob"),
+    ("Golem", "🪨", "Village ki raksha karta hai, iron drop karta hai", "Mob"),
+    ("Dragon Egg", "🥚", "Ender Dragon ko harane ke baad milta hai", "Block"),
+    ("Minecraft", "⛏️", "Is game ka hi naam", "Special"),
+]
+
+
+class MCGuessView(discord.ui.View):
+    def __init__(self, guild, user_id: int, answer: str, options, hint_emoji: str, hint_desc: str,
+                 category: str, started_at: float, channel):
+        super().__init__(timeout=35)
+        self.guild = guild
+        self.user_id = user_id
+        self.answer = answer
+        self.options = options
+        self.hint_emoji = hint_emoji
+        self.hint_desc = hint_desc
+        self.category = category
+        self.started_at = started_at
+        self.channel = channel
+        self.answered = False
+        self.message = None
+        self._build()
+
+    def _build(self):
+        for i, opt in enumerate(self.options):
+            btn = discord.ui.Button(label=opt, style=discord.ButtonStyle.primary)
+            btn.callback = self._make_cb(opt)
+            self.add_item(btn)
+
+    def _make_cb(self, opt):
+        async def _cb(interaction: discord.Interaction):
+            if interaction.user.id != self.user_id:
+                owner_mention = f"<@{self.user_id}>"
+                await interaction.response.send_message(
+                    f"❌ Ye challenge {owner_mention} ka hai — apna `/mcguess` chalao!",
+                    ephemeral=True,
+                )
+                return
+            if self.answered:
+                await interaction.response.send_message("Ye round already khatam ho chuka hai.", ephemeral=True)
+                return
+            self.answered = True
+            elapsed = max(0.0, time.time() - self.started_at)
+            correct = (opt == self.answer)
+            for item in self.children:
+                item.disabled = True
+                if isinstance(item, discord.ui.Button):
+                    if item.label == self.answer:
+                        item.style = discord.ButtonStyle.success
+                    elif item.label == opt and not correct:
+                        item.style = discord.ButtonStyle.danger
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            if correct:
+                speed_bonus = max(0, int((30.0 - elapsed) / 3.0))
+                xp = 15 + speed_bonus
+                emb = discord.Embed(
+                    title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}",
+                    description=(
+                        f"**{interaction.user.mention}** ne sahi answer diya: **{self.answer}**\n"
+                        f"⏱️ Time: `{elapsed:.1f}s` • ⚡ Speed Bonus: `+{speed_bonus} XP`\n"
+                        f"🎁 Reward: **+{xp} XP**"
+                    ),
+                    color=0x22C55E,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc),
+                )
+                action_txt = f"Correct in {elapsed:.1f}s • +{xp} XP"
+            else:
+                emb = discord.Embed(
+                    title=f"❌ 𝐖𝐑𝐎𝐍𝐆 𝐀𝐍𝐒𝐖𝐄𝐑",
+                    description=(
+                        f"**{interaction.user.mention}** ne **{opt}** choose kiya, par sahi answer tha **{self.answer}**.\n"
+                        f"Agli baar aur tez! ⚡"
+                    ),
+                    color=0xEF4444,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc),
+                )
+                action_txt = f"Wrong answer ({opt}) • Answer: {self.answer}"
+            emb.set_thumbnail(url=interaction.user.display_avatar.url)
+            emb.set_footer(text=_clean_footer(self.guild, "MC Guess"))
+            try:
+                await interaction.response.edit_message(embed=emb, view=self)
+            except Exception:
+                pass
+            if correct:
+                await _award_xp(interaction.user, xp, self.channel)
+
+        return _cb
+
+    async def on_timeout(self):
+        if self.answered:
+            return
+        self.answered = True
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                E = lambda n, d: _inv_emoji(self.guild, n, d)
+                emb = discord.Embed(
+                    title=f"⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏!",
+                    description=f"Kisi ne time par answer nahi diya.\nSahi answer tha: **{self.answer}**",
+                    color=0x64748B,
+                )
+                emb.set_footer(text=_clean_footer(self.guild, "MC Guess"))
+                await self.message.edit(embed=emb, view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="mcguess", description="Minecraft item/mob guess karo aur XP jeeto!")
+async def mcguess_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        return
+    answer, hint_emoji, hint_desc, category = random.choice(MC_GUESS_ITEMS)
+    pool = [x[0] for x in MC_GUESS_ITEMS if x[0] != answer]
+    wrong = random.sample(pool, 3)
+    options = [answer] + wrong
+    random.shuffle(options)
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    emb = discord.Embed(
+        title=f"⛏️ 𝐌𝐂 𝐆𝐔𝐄𝐒𝐒 𝐂𝐇𝐀𝐋𝐋𝐄𝐍𝐆𝐄 {E('heart_rainbow', '💖')}",
+        description=(
+            f"**Hint:** {hint_emoji} {hint_desc}\n"
+            f"**Category:** `{category}`\n\n"
+            f"⏱️ **30 seconds** me sahi option choose karo — jaldi karo, zyada XP milega!"
+        ),
+        color=0x2F7CF6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
+    emb.set_footer(text=_clean_footer(guild, "MC Guess • +15 XP + Speed Bonus"))
+    view = MCGuessView(guild, interaction.user.id, answer, options, hint_emoji, hint_desc, category, time.time(), interaction.channel)
+    try:
+        await interaction.response.send_message(embed=emb, view=view)
+        view.message = await interaction.original_response()
+    except Exception as e:
+        print(f"[!] mcguess failed: {e}", flush=True)
+
+
+# ----- Blockle (Minecraft Wordle) -----
+BLOCKLE_WORDS = [
+    "STONE", "GRASS", "SWORD", "APPLE", "BREAD", "TORCH", "CHEST", "SHEEP", "SKULL", "SLIME",
+    "BLAZE", "GHAST", "STEVE", "PEARL", "ARMOR", "ARROW", "WHEAT", "SUGAR", "PAPER", "MELON",
+    "COCOA", "FLINT", "BRICK", "GLASS", "WATER", "TOTEM", "SPAWN", "BIOME", "CHUNK", "HORSE",
+    "SQUID", "GOLEM", "MAGMA", "CACTUS", "BERRY", "ANVIL", "LEVER", "PLATE", "CLOCK", "STEEL",
+    "SHIELD", "HELMET", "BOOTS", "BOAT", "SADDLE", "BUCKET", "SHEARS", "CORAL", "SCULK", "CANDLE",
+    "BANNER", "LANTERN", "ENDER", "NETHER", "PORTAL", "PIGLIN", "WITHER", "DRAGON", "VILLAGE",
+    "RAVINE", "TEMPLE", "DESERT", "FOREST", "SWAMP", "TAIGA", "PLAINS", "JUNGLE", "MESA",
+    "OCEAN", "RIVER", "BEACH", "CAVE", "MINES", "MOB", "PIXEL", "BLOCK", "MINER", "CRAFT",
+]
+BLOCKLE_WORDS = [w for w in BLOCKLE_WORDS if len(w) == 5 and w.isalpha()]
+
+
+def _blockle_root() -> dict:
+    d = STATE.setdefault("blockle", {})
+    if not isinstance(d, dict):
+        d = {}
+        STATE["blockle"] = d
+    d.setdefault("games", {})
+    d.setdefault("stats", {})
+    return d
+
+
+def _blockle_day() -> str:
+    return datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d")
+
+
+def _blockle_daily_word(day: str) -> str:
+    rng = random.Random("blockle-" + day)
+    return rng.choice(BLOCKLE_WORDS)
+
+
+def _blockle_feedback(guess: str, answer: str):
+    guess = guess.upper()
+    answer = answer.upper()
+    res = ["⬛"] * 5
+    counts = {}
+    for i, ch in enumerate(answer):
+        if guess[i] == ch:
+            res[i] = "🟩"
+        else:
+            counts[ch] = counts.get(ch, 0) + 1
+    for i, ch in enumerate(guess):
+        if res[i] == "🟩":
+            continue
+        if counts.get(ch, 0) > 0:
+            res[i] = "🟨"
+            counts[ch] -= 1
+    return res, guess
+
+
+def _blockle_user_stats(uid: str) -> dict:
+    st = _blockle_root()["stats"].get(uid) or {}
+    return {
+        "played": int(st.get("played", 0)),
+        "wins": int(st.get("wins", 0)),
+        "streak": int(st.get("streak", 0)),
+        "best": int(st.get("best", 0)),
+        "last_day": st.get("last_day", ""),
+    }
+
+
+def _blockle_game_for(user_id, day: str | None = None):
+    day = day or _blockle_day()
+    root = _blockle_root()
+    uid = str(user_id)
+    game = root["games"].get(uid)
+    if not isinstance(game, dict) or game.get("day") != day:
+        game = {
+            "day": day,
+            "word": _blockle_daily_word(day),
+            "guesses": [],
+            "done": False,
+            "won": False,
+        }
+        root["games"][uid] = game
+        # keep only today's games to avoid bloat
+        for k in list(root["games"].keys()):
+            if root["games"][k].get("day") != day:
+                root["games"].pop(k, None)
+        save_state(STATE)
+    return game
+
+
+def _blockle_embed(guild, user, game: dict) -> discord.Embed:
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    word = game["word"]
+    guesses = game.get("guesses") or []
+    lines = []
+    for g in guesses:
+        if isinstance(g, dict):
+            guess = g.get("guess", "")
+            fb = g.get("fb") or []
+        else:
+            guess = str(g)
+            fb, _ = _blockle_feedback(guess, word)
+        lines.append("".join(fb) + f"  **{guess.upper()}**")
+    for _ in range(6 - len(lines)):
+        lines.append("⬛⬛⬛⬛⬛  `_ _ _ _ _`")
+    done = bool(game.get("done"))
+    won = bool(game.get("won"))
+    if done:
+        status = f"{E('al_party', '🎉')} **Solved!** Word tha **{word}**" if won else f"💀 **Game Over** — Word tha **{word}**"
+    else:
+        status = f"Guess karo — **{6 - len(guesses)} tries left**\n🟩 Right spot • 🟨 Wrong spot • ⬛ Not in word"
+    emb = discord.Embed(
+        title=f"🧩 𝐁𝐋𝐎𝐂𝐊𝐋𝐄 — 𝐃𝐀𝐈𝐋𝐘 𝐖𝐎𝐑𝐃",
+        description=(
+            f"**{user.display_name}** • Daily Minecraft Wordle\n\n"
+            + "\n".join(lines) + "\n\n"
+            + status
+        ),
+        color=0x22C55E if won else (0x64748B if done else 0x2F7CF6),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_author(name=f"Blockle • {_blockle_day()}", icon_url=user.display_avatar.url)
+    emb.set_thumbnail(url=user.display_avatar.url)
+    st = _blockle_user_stats(str(user.id))
+    emb.add_field(name="Played", value=f"`{st['played']}`", inline=True)
+    emb.add_field(name="Wins", value=f"`{st['wins']}`", inline=True)
+    emb.add_field(name="Streak", value=f"🔥 `{st['streak']}`", inline=True)
+    emb.add_field(name="Best Streak", value=f"🏆 `{st['best']}`", inline=True)
+    if not done:
+        # avoid leaking word in footer/hints
+        emb.add_field(name="Reward", value="Win = **+25 XP** (kam tries = zyada bonus)", inline=True)
+    emb.set_footer(text=_clean_footer(guild, "Blockle • Resets midnight IST"))
+    return emb
+
+
+def _blockle_process_guess(guild, user, game: dict, word_raw: str):
+    """Validate + apply a Blockle guess. Returns (ok, message, emb, xp, done, won)."""
+    guess = (word_raw or "").strip().upper()
+    if game.get("done"):
+        return False, "Aaj ka Blockle already khatam ho chuka hai — kal wapas aao!", None, 0, True, bool(game.get("won"))
+    if len(guess) != 5 or not guess.isalpha():
+        return False, "❌ Sirf **5 letters** ka valid word daalo (A-Z).", None, 0, False, False
+    guesses = game.setdefault("guesses", [])
+    if len(guesses) >= 6:
+        game["done"] = True
+        save_state(STATE)
+        return False, "Attempts khatam ho gaye.", _blockle_embed(guild, user, game), 0, True, False
+    fb, guess = _blockle_feedback(guess, game["word"])
+    guesses.append({"guess": guess, "fb": fb})
+    won = guess == game["word"]
+    done = won or len(guesses) >= 6
+    xp = 0
+    if done:
+        game["done"] = True
+        game["won"] = won
+        root = _blockle_root()
+        st = root["stats"].setdefault(str(user.id), {})
+        today = _blockle_day()
+        yesterday = (datetime.datetime.now(IST_TZ) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        st["played"] = int(st.get("played", 0)) + 1
+        played_yesterday = st.get("last_day") in (today, yesterday)
+        if won:
+            st["wins"] = int(st.get("wins", 0)) + 1
+            st["streak"] = (int(st.get("streak", 0)) + 1) if played_yesterday else 1
+            st["best"] = max(int(st.get("best", 0)), int(st["streak"]))
+            base = 25
+            bonus = max(0, 6 - len(guesses)) * 4
+            xp = base + bonus
+        else:
+            st["streak"] = 0
+            xp = 0
+        st["last_day"] = today
+    save_state(STATE)
+    emb = _blockle_embed(guild, user, game)
+    if done:
+        if won:
+            msg = f"🎉 Sahi jawab! **+{xp} XP** mila. Kal naya word aayega {_inv_emoji(guild, 'heart_rainbow', '💖')}"
+        else:
+            msg = f"💀 Attempts khatam — word tha **{game['word']}**. Kal phir try karo!"
+    else:
+        msg = f"✅ Guess locked! **{6 - len(guesses)} tries left**."
+    return True, msg, emb, xp, done, won
+
+
+class BlockleGuessModal(discord.ui.Modal, title="Blockle — Guess the Word"):
+    def __init__(self, view, guild, user):
+        super().__init__(timeout=120)
+        self.view_ref = view
+        self.guild = guild
+        self.user = user
+        self.word_input = discord.ui.TextInput(
+            label="5-letter Minecraft word",
+            placeholder="e.g. STONE",
+            min_length=5,
+            max_length=5,
+            required=True,
+        )
+        self.add_item(self.word_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        game = _blockle_game_for(interaction.user.id)
+        ok, msg, emb, xp, done, won = _blockle_process_guess(
+            self.guild, interaction.user, game, str(self.word_input.value)
+        )
+        if emb is not None and self.view_ref.message is not None:
+            if done:
+                self.view_ref.guess_btn.disabled = True
+            try:
+                await self.view_ref.message.edit(embed=emb, view=self.view_ref)
+            except Exception:
+                pass
+        if ok and xp > 0:
+            await _award_xp(interaction.user, xp, interaction.channel)
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class BlockleView(discord.ui.View):
+    def __init__(self, guild, user):
+        super().__init__(timeout=900)
+        self.guild = guild
+        self.user = user
+        self.message = None
+        E = lambda n: _inv_partial(guild, n)
+        self.guess_btn = discord.ui.Button(label="Guess Word", style=discord.ButtonStyle.success)
+        em = E("a_link") or E("a_verified")
+        if em is not None:
+            self.guess_btn.emoji = em
+        self.guess_btn.callback = self._open_modal
+        self.add_item(self.guess_btn)
+
+    async def _open_modal(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user.id:
+            await interaction.response.send_message(
+                f"❌ Ye Blockle board {self.user.mention} ka hai — apna `/blockle` chalao!",
+                ephemeral=True,
+            )
+            return
+        game = _blockle_game_for(interaction.user.id)
+        if game.get("done"):
+            await interaction.response.send_message("Aaj ka Blockle khatam! Kal naya word aayega.", ephemeral=True)
+            return
+        await interaction.response.send_modal(BlockleGuessModal(self, self.guild, self.user))
+
+
+@app_commands.command(name="blockle", description="Daily Minecraft Wordle — 5 letter word guess karo!")
+async def blockle_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        return
+    user = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+    if user is None:
+        await interaction.response.send_message("Member nahi mila.", ephemeral=True)
+        return
+    game = _blockle_game_for(user.id)
+    emb = _blockle_embed(guild, user, game)
+    done = bool(game.get("done"))
+    view = BlockleView(guild, user)
+    if done:
+        view.guess_btn.disabled = True
+    try:
+        await interaction.response.send_message(embed=emb, view=view, ephemeral=False)
+        view.message = await interaction.original_response()
+    except Exception as e:
+        print(f"[!] blockle failed: {e}", flush=True)
+
+
+# ----- Reaction Race -----
+class ReactionRaceView(discord.ui.View):
+    def __init__(self, guild, channel, host):
+        super().__init__(timeout=25)
+        self.guild = guild
+        self.channel = channel
+        self.host = host
+        self.message = None
+        self.live = False
+        self.done = False
+        self.go_wall = 0.0
+        self.winner = None
+        self.start_task = None
+        self.btn = discord.ui.Button(label="React!", style=discord.ButtonStyle.success)
+        em = _inv_partial(guild, "a_bolt") or _inv_partial(guild, "a_verified")
+        if em is not None:
+            self.btn.emoji = em
+        self.btn.callback = self._react
+        self.add_item(self.btn)
+
+    def _base_embed(self, state: str) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        if state == "wait":
+            emb = discord.Embed(
+                title=f"{E('a_bolt', '⚡')} 𝐑𝐄𝐀𝐂𝐓𝐈𝐎𝐍 𝐑𝐀𝐂𝐄",
+                description=(
+                    "**Ready ho jao...** 👀\n"
+                    "Jab message **GO!** ho jaye tab sabse pehle **React!** button dabao.\n\n"
+                    "⏳ Wait for the green signal — jaldi dabaya to early ho jayega!"
+                ),
+                color=0xF59E0B,
+            )
+        elif state == "go":
+            emb = discord.Embed(
+                title=f"🟢 𝐆𝐎! 𝐑𝐄𝐀𝐂𝐓 𝐍𝐎𝐖! ⚡",
+                description="**Jaise ho sake button dabao!**\nSabse pehle react karne wala jeetega 🏆",
+                color=0x22C55E,
+            )
+        elif state == "winner":
+            emb = discord.Embed(
+                title=f"{E('al_party', '🎉')} 𝐅𝐀𝐒𝐓𝐄𝐒𝐓 𝐑𝐄𝐀𝐂𝐓𝐈𝐎𝐍!",
+                description=(
+                    f"🏆 Winner: **{self.winner.mention if self.winner else '—'}**\n"
+                    f"⚡ Time: **{getattr(self, 'win_ms', 0)} ms**\n"
+                    f"🎁 Reward: **+20 XP**"
+                ),
+                color=0xFACC15,
+            )
+            if self.winner is not None:
+                emb.set_thumbnail(url=self.winner.display_avatar.url)
+        else:
+            emb = discord.Embed(
+                title="⌛ 𝐍𝐎 𝐑𝐄𝐀𝐂𝐓𝐈𝐎𝐍",
+                description="Kisi ne time par react nahi kiya. Agli baar aur fast!",
+                color=0x64748B,
+            )
+        emb.set_footer(text=_clean_footer(self.guild, "Reaction Race"))
+        return emb
+
+    async def begin(self):
+        try:
+            await asyncio.sleep(random.uniform(3.0, 8.0))
+            if self.done or self.message is None:
+                return
+            self.live = True
+            self.go_wall = time.perf_counter()
+            await self.message.edit(embed=self._base_embed("go"), view=self)
+            await asyncio.sleep(12.0)
+            if not self.done:
+                self.done = True
+                self.btn.disabled = True
+                if self.message is not None:
+                    await self.message.edit(embed=self._base_embed("timeout"), view=self)
+        except Exception:
+            pass
+
+    async def _react(self, interaction: discord.Interaction):
+        if interaction.user.bot:
+            return
+        if self.done:
+            await interaction.response.send_message("Round khatam ho chuka hai.", ephemeral=True)
+            return
+        if not self.live:
+            await interaction.response.send_message("⏳ **Too early!** Ruko, abhi GO nahi hua.", ephemeral=True)
+            return
+        self.done = True
+        self.winner = interaction.user
+        self.win_ms = max(1, int((time.perf_counter() - self.go_wall) * 1000))
+        self.btn.disabled = True
+        emb = self._base_embed("winner")
+        try:
+            await interaction.response.edit_message(embed=emb, view=self)
+        except Exception:
+            pass
+        await _award_xp(interaction.user, 20, self.channel)
+
+
+@app_commands.command(name="reactionrace", description="Reaction Race — GO! hote hi pehle React dabao aur XP jeeto!")
+async def reactionrace_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        return
+    view = ReactionRaceView(guild, interaction.channel, interaction.user)
+    try:
+        await interaction.response.send_message(embed=view._base_embed("wait"), view=view)
+        view.message = await interaction.original_response()
+        view.start_task = asyncio.create_task(view.begin())
+    except Exception as e:
+        print(f"[!] reactionrace failed: {e}", flush=True)
+
+
+# ----- Tic-Tac-Toe -----
+TTT_LINES = [
+    (0, 1, 2), (3, 4, 5), (6, 7, 8),
+    (0, 3, 6), (1, 4, 7), (2, 5, 8),
+    (0, 4, 8), (2, 4, 6),
+]
+
+
+def _ttt_winner(board):
+    for a, b, c in TTT_LINES:
+        if board[a] and board[a] == board[b] == board[c]:
+            return board[a], (a, b, c)
+    if all(board):
+        return "draw", ()
+    return None, ()
+
+
+class TicTacToeView(discord.ui.View):
+    def __init__(self, guild, channel, player_x, player_o):
+        super().__init__(timeout=180)
+        self.guild = guild
+        self.channel = channel
+        self.player_x = player_x
+        self.player_o = player_o
+        self.board = [""] * 9
+        self.turn = "X"
+        self.done = False
+        self.message = None
+        self.buttons = []
+        for i in range(9):
+            btn = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.secondary, row=i // 3)
+            btn.callback = self._make_cb(i)
+            self.buttons.append(btn)
+            self.add_item(btn)
+
+    def _embed(self, result: str = "", winner_mark: str = "") -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        board = self.board
+        rows = []
+        for r in range(3):
+            cells = []
+            for c in range(3):
+                v = board[r * 3 + c]
+                cells.append("❌" if v == "X" else ("⭕" if v == "O" else "▫️"))
+            rows.append("  ".join(cells))
+        if self.done and result == "win":
+            title = f"{E('al_party', '🎉')} 𝐆𝐀𝐌𝐄 𝐎𝐕𝐄𝐑 — {winner_mark} 𝐖𝐈𝐍𝐒!"
+            color = 0xFACC15
+            desc = (
+                f"🏆 Winner: **{self.player_x.mention if winner_mark == 'X' else self.player_o.mention}**\n"
+                f"🎁 Reward: **+30 XP**"
+            )
+        elif self.done and result == "draw":
+            title = "🤝 𝐃𝐑𝐀𝐖!"
+            color = 0x64748B
+            desc = "Koi nahi jeeta — dono ko **+15 XP**."
+        else:
+            title = f"❌ 𝐓𝐈𝐂 𝐓𝐀𝐂 𝐓𝐎𝐄 ⭕"
+            color = 0x8B5CF6
+            current = self.player_x if self.turn == "X" else self.player_o
+            mark = "❌" if self.turn == "X" else "⭕"
+            desc = f"**Turn:** {current.mention} — {mark}\n`X` = {self.player_x.display_name} • `O` = {self.player_o.display_name}"
+        emb = discord.Embed(
+            title=title,
+            description="\n".join(f"> {r}" for r in rows) + f"\n\n{desc}",
+            color=color,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_footer(text=_clean_footer(self.guild, "Tic-Tac-Toe"))
+        return emb
+
+    def _make_cb(self, idx: int):
+        async def _cb(interaction: discord.Interaction):
+            if self.done:
+                await interaction.response.send_message("Ye game khatam ho chuka hai.", ephemeral=True)
+                return
+            if interaction.user.id not in (self.player_x.id, self.player_o.id):
+                await interaction.response.send_message("❌ Ye game sirf dono players ke liye hai.", ephemeral=True)
+                return
+            mark = "X" if interaction.user.id == self.player_x.id else "O"
+            if mark != self.turn:
+                await interaction.response.send_message(f"⏳ Tumhara turn nahi hai — wait karo.", ephemeral=True)
+                return
+            if self.board[idx]:
+                await interaction.response.send_message("Ye cell already bhara hua hai.", ephemeral=True)
+                return
+            self.board[idx] = mark
+            btn = self.buttons[idx]
+            btn.label = "❌" if mark == "X" else "⭕"
+            btn.style = discord.ButtonStyle.danger if mark == "X" else discord.ButtonStyle.success
+            btn.disabled = True
+            winner, line = _ttt_winner(self.board)
+            if winner:
+                self.done = True
+                for b in self.buttons:
+                    b.disabled = True
+                if winner == "draw":
+                    emb = self._embed("draw")
+                    try:
+                        await interaction.response.edit_message(embed=emb, view=self)
+                    except Exception:
+                        pass
+                    await _award_xp(self.player_x, 15, self.channel)
+                    await _award_xp(self.player_o, 15, self.channel)
+                else:
+                    for i in line:
+                        self.buttons[i].style = discord.ButtonStyle.primary
+                    emb = self._embed("win", winner)
+                    try:
+                        await interaction.response.edit_message(embed=emb, view=self)
+                    except Exception:
+                        pass
+                    win_member = self.player_x if winner == "X" else self.player_o
+                    lose_member = self.player_o if winner == "X" else self.player_x
+                    await _award_xp(win_member, 30, self.channel)
+                    await _award_xp(lose_member, 10, self.channel)
+            else:
+                self.turn = "O" if self.turn == "X" else "X"
+                try:
+                    await interaction.response.edit_message(embed=self._embed(), view=self)
+                except Exception:
+                    pass
+        return _cb
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self.done = True
+        for b in self.buttons:
+            b.disabled = True
+        if self.message is not None:
+            try:
+                emb = discord.Embed(
+                    title="⌛ Game Timed Out",
+                    description="Koi move nahi hua — game cancel ho gaya. Naya match `/tictactoe` se shuru karo.",
+                    color=0x64748B,
+                )
+                emb.set_footer(text=_clean_footer(self.guild, "Tic-Tac-Toe"))
+                await self.message.edit(embed=emb, view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="tictactoe", description="@user ko Tic-Tac-Toe challenge karo aur XP jeeto!")
+@app_commands.describe(opponent="Jis user ko challenge karna hai")
+async def tictactoe_cmd(interaction: discord.Interaction, opponent: discord.Member):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        return
+    starter = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+    if starter is None:
+        await interaction.response.send_message("Member nahi mila.", ephemeral=True)
+        return
+    if opponent.bot:
+        await interaction.response.send_message("❌ Bot se nahi khel sakte.", ephemeral=True)
+        return
+    if opponent.id == starter.id:
+        await interaction.response.send_message("❌ Khud ko challenge nahi kar sakte — kisi aur ko mention karo.", ephemeral=True)
+        return
+    view = TicTacToeView(guild, interaction.channel, starter, opponent)
+    try:
+        await interaction.response.send_message(
+            content=f"{opponent.mention} — {starter.mention} ne tumhe Tic-Tac-Toe challenge kiya! ❌ vs ⭕",
+            embed=view._embed(),
+            view=view,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        )
+        view.message = await interaction.original_response()
+    except Exception as e:
+        print(f"[!] tictactoe failed: {e}", flush=True)
+
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -4219,6 +4976,10 @@ def create_bot(privileged: bool):
     tree.add_command(GiveawayGroup())
     tree.add_command(LevelGroup())
     tree.add_command(TicketGroup())
+    tree.add_command(mcguess_cmd)
+    tree.add_command(blockle_cmd)
+    tree.add_command(reactionrace_cmd)
+    tree.add_command(tictactoe_cmd)
 
     @tree.command(name="rank", description="Apna ya kisi user ka XP rank card dekho")
     @app_commands.describe(user="Kis user ka rank dekhna hai (optional)")
