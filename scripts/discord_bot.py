@@ -1733,9 +1733,12 @@ async def _ai_chat_scanner(client):
 # ---------------------------------------------------------------------------
 def _inv_root() -> dict:
     d = STATE.setdefault("invite_tracker", {})
-    d.setdefault("users", {})
-    d.setdefault("member_inviter", {})
-    d.setdefault("invite_cache", {})
+    if not isinstance(d, dict):
+        d = {"users": {}, "member_inviter": {}, "invite_cache": {}}
+        STATE["invite_tracker"] = d
+    for k in ("users", "member_inviter", "invite_cache"):
+        if not isinstance(d.get(k), dict):
+            d[k] = {}
     return d
 
 
@@ -1761,6 +1764,8 @@ def _inv_partial(guild, name: str):
 
 def _inv_user_stats(uid) -> dict:
     d = _inv_root()["users"].get(str(uid)) or {}
+    if not isinstance(d, dict):
+        d = {}
     total = int(d.get("total", 0))
     fake = int(d.get("fake", 0))
     left = int(d.get("left", 0))
@@ -1948,7 +1953,9 @@ async def _invite_user_embed(guild, user: discord.Member, live_invites=None) -> 
 def _invite_leaderboard_data(guild):
     root = _inv_root()
     rows = []
-    for uid, st in root["users"].items():
+    for uid, st in list(root["users"].items()):
+        if not isinstance(st, dict):
+            continue
         member = guild.get_member(int(uid)) if str(uid).isdigit() else None
         stats = _inv_user_stats(uid)
         total = stats["total"]
@@ -2051,32 +2058,53 @@ class InviteGroup(app_commands.Group):
 
     @app_commands.command(name="me", description="Apne total, real, fake aur left invites dekho")
     async def me(self, interaction: discord.Interaction):
-        await interaction.response.defer()
         if interaction.guild is None:
-            await interaction.followup.send("Ye command sirf server me chalegi.")
+            await interaction.response.send_message("Ye command sirf server me chalegi.", ephemeral=True)
             return
-        member = interaction.guild.get_member(interaction.user.id) or interaction.user
-        embed = await _invite_user_embed(interaction.guild, member)
-        await interaction.followup.send(embed=embed)
+        try:
+            member = interaction.guild.get_member(interaction.user.id) or interaction.user
+            embed = await _invite_user_embed(interaction.guild, member)
+            await interaction.response.send_message(embed=embed)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            msg = f"❌ Invite stats load nahi hue: {e}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
 
     @app_commands.command(name="user", description="Kisi user ke invites dekho")
     async def user_cmd(self, interaction: discord.Interaction, user: discord.Member):
-        await interaction.response.defer()
         if interaction.guild is None:
-            await interaction.followup.send("Ye command sirf server me chalegi.")
+            await interaction.response.send_message("Ye command sirf server me chalegi.", ephemeral=True)
             return
-        embed = await _invite_user_embed(interaction.guild, user)
-        await interaction.followup.send(embed=embed)
+        try:
+            embed = await _invite_user_embed(interaction.guild, user)
+            await interaction.response.send_message(embed=embed)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            msg = f"❌ Invite stats load nahi hue: {e}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
 
     @app_commands.command(name="lb", description="Invite leaderboard (Next / Previous buttons)")
     async def lb(self, interaction: discord.Interaction):
-        await interaction.response.defer()
         if interaction.guild is None:
-            await interaction.followup.send("Ye command sirf server me chalegi.")
+            await interaction.response.send_message("Ye command sirf server me chalegi.", ephemeral=True)
             return
-        pages = _invite_leaderboard_pages(interaction.guild)
-        view = InviteLeaderboardView(pages, interaction.guild) if len(pages) > 1 else None
-        await interaction.followup.send(embed=pages[0], view=view)
+        try:
+            pages = _invite_leaderboard_pages(interaction.guild)
+            view = InviteLeaderboardView(pages, interaction.guild) if len(pages) > 1 else None
+            await interaction.response.send_message(embed=pages[0], view=view)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            msg = f"❌ Invite leaderboard load nahi hui: {e}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
 
     @app_commands.command(name="refresh", description="Invite cache turant refresh karo (staff only)")
     async def refresh_cmd(self, interaction: discord.Interaction):
@@ -4349,6 +4377,19 @@ def create_bot(privileged: bool):
         )
         embed.set_footer(text="McxBot AI • Powered By RockSky1")
         await interaction.response.send_message(embed=embed)
+
+    @tree.error
+    async def _tree_error(interaction: discord.Interaction, error):
+        try:
+            import traceback
+            traceback.print_exception(type(error), error, error.__traceback__)
+            msg = f"❌ Command error: {str(error)[:300]}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except Exception:
+            pass
 
     @client.event
     async def on_ready():
