@@ -4411,12 +4411,66 @@ MC_GUESS_ITEMS = [
 ]
 
 
+async def _ai_mcguess_question():
+    """Ask the AI for a fresh Minecraft guess question. Falls back to the local bank."""
+    try:
+        recent = [str(x) for x in (STATE.get("mcguess_recent") or [])][-15:]
+        system = (
+            "You create fun Minecraft guessing challenges for a Discord community.\n"
+            "Reply with ONLY a single valid JSON object, no markdown, no explanation.\n"
+            'Format: {"answer": "Creeper", "hint": "Green silent mob that explodes when it gets close", '
+            '"category": "Mob", "emoji": "💥", "wrong": ["Zombie", "Skeleton", "Spider"]}\n'
+            "Rules:\n"
+            "- answer: a real Minecraft item, mob, block, biome, potion or boss (short name, max 30 chars).\n"
+            "- hint: one clear English riddle/sentence (max 110 chars) that uniquely describes the answer without saying the word.\n"
+            "- category: one of Mob, Block, Item, Biome, Boss, Special.\n"
+            "- emoji: one fitting emoji.\n"
+            "- wrong: exactly 3 other real Minecraft things from the same category, never the answer.\n"
+            "- Keep it accurate and friendly for all ages."
+        )
+        user = (
+            "Create one fresh question now. Avoid repeating these recent answers: "
+            + (", ".join(recent) if recent else "none")
+        )
+        raw = await chat_completion(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0.9, top_p=0.9, max_tokens=220, timeout=30,
+        )
+        text = clean_final_reply(raw).strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        if "{" in text and "}" in text:
+            text = text[text.index("{") : text.rindex("}") + 1]
+        data = json.loads(text)
+        answer = str(data.get("answer") or "").strip()[:40]
+        hint = str(data.get("hint") or "").strip()[:160]
+        category = str(data.get("category") or "Special").strip().title()[:20]
+        emoji = str(data.get("emoji") or "").strip()[:4] or "❓"
+        wrong_raw = data.get("wrong") or []
+        wrong = []
+        for w in wrong_raw:
+            w = str(w).strip()[:40]
+            if w and w.lower() != answer.lower() and w.lower() not in [x.lower() for x in wrong]:
+                wrong.append(w)
+        if len(answer) >= 2 and len(hint) >= 8 and len(wrong) >= 3:
+            recent.append(answer)
+            STATE["mcguess_recent"] = recent[-20:]
+            save_state(STATE)
+            return answer, hint, category, emoji, wrong[:3]
+    except Exception as e:
+        print(f"[!] AI mcguess generation failed, using local bank: {e}", flush=True)
+    answer, hint_emoji, hint_desc, category = random.choice(MC_GUESS_ITEMS)
+    pool = [x[0] for x in MC_GUESS_ITEMS if x[0].lower() != answer.lower()]
+    wrong = random.sample(pool, 3)
+    return answer, hint_desc, category, hint_emoji, wrong
+
+
 class MCGuessView(discord.ui.View):
-    def __init__(self, guild, user_id: int, answer: str, options, hint_emoji: str, hint_desc: str,
+    def __init__(self, guild, answer: str, options, hint_emoji: str, hint_desc: str,
                  category: str, started_at: float, channel):
-        super().__init__(timeout=35)
+        super().__init__(timeout=45)
         self.guild = guild
-        self.user_id = user_id
         self.answer = answer
         self.options = options
         self.hint_emoji = hint_emoji
@@ -4424,123 +4478,126 @@ class MCGuessView(discord.ui.View):
         self.category = category
         self.started_at = started_at
         self.channel = channel
-        self.answered = False
+        self.done = False
+        self.attempted: set[int] = set()
         self.message = None
         self._build()
 
     def _build(self):
-        for i, opt in enumerate(self.options):
+        for opt in self.options:
             btn = discord.ui.Button(label=opt, style=discord.ButtonStyle.primary)
             btn.callback = self._make_cb(opt)
             self.add_item(btn)
 
+    def _question_embed(self) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        emb = discord.Embed(
+            title=f"⛏️ 𝐌𝐂 𝐆𝐔𝐄𝐒𝐒 𝐂𝐇𝐀𝐋𝐋𝐄𝐍𝐆𝐄 {E('heart_rainbow', '💖')}",
+            description=(
+                f"**Hint:** {self.hint_emoji} {self.hint_desc}\n"
+                f"**Category:** `{self.category}`\n\n"
+                f"👥 **Open to everyone** — first correct guess wins!\n"
+                f"⏱️ **45 seconds** • faster guess = more XP"
+            ),
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
+        emb.set_footer(text=_clean_footer(self.guild, "MC Guess • +15 XP + Speed Bonus"))
+        return emb
+
     def _make_cb(self, opt):
         async def _cb(interaction: discord.Interaction):
-            if interaction.user.id != self.user_id:
-                owner_mention = f"<@{self.user_id}>"
+            if interaction.user.bot:
+                return
+            if self.done:
+                await interaction.response.send_message("This round has already ended.", ephemeral=True)
+                return
+            if interaction.user.id in self.attempted:
                 await interaction.response.send_message(
-                    f"❌ Ye challenge {owner_mention} ka hai — apna `/mcguess` chalao!",
-                    ephemeral=True,
+                    "You already tried this round — wait for the next one.", ephemeral=True
                 )
                 return
-            if self.answered:
-                await interaction.response.send_message("Ye round already khatam ho chuka hai.", ephemeral=True)
+            self.attempted.add(interaction.user.id)
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            if opt != self.answer:
+                # Wrong guess: lock only that option, keep the round open for everyone else.
+                for item in self.children:
+                    if isinstance(item, discord.ui.Button) and item.label == opt:
+                        item.style = discord.ButtonStyle.danger
+                        item.disabled = True
+                await interaction.response.send_message(
+                    f"❌ **{opt}** is not the answer. Try another option next time!", ephemeral=True
+                )
+                try:
+                    await interaction.message.edit(view=self)
+                except Exception:
+                    pass
                 return
-            self.answered = True
+            # Correct answer — first correct guesser wins the round.
+            self.done = True
             elapsed = max(0.0, time.time() - self.started_at)
-            correct = (opt == self.answer)
+            speed_bonus = max(0, int((40.0 - elapsed) / 3.0))
+            xp = 15 + speed_bonus
             for item in self.children:
                 item.disabled = True
                 if isinstance(item, discord.ui.Button):
                     if item.label == self.answer:
                         item.style = discord.ButtonStyle.success
-                    elif item.label == opt and not correct:
-                        item.style = discord.ButtonStyle.danger
-            E = lambda n, d: _inv_emoji(self.guild, n, d)
-            if correct:
-                speed_bonus = max(0, int((30.0 - elapsed) / 3.0))
-                xp = 15 + speed_bonus
-                emb = discord.Embed(
-                    title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}",
-                    description=(
-                        f"**{interaction.user.mention}** ne sahi answer diya: **{self.answer}**\n"
-                        f"⏱️ Time: `{elapsed:.1f}s` • ⚡ Speed Bonus: `+{speed_bonus} XP`\n"
-                        f"🎁 Reward: **+{xp} XP**"
-                    ),
-                    color=0x22C55E,
-                    timestamp=datetime.datetime.now(datetime.timezone.utc),
-                )
-                action_txt = f"Correct in {elapsed:.1f}s • +{xp} XP"
-            else:
-                emb = discord.Embed(
-                    title=f"❌ 𝐖𝐑𝐎𝐍𝐆 𝐀𝐍𝐒𝐖𝐄𝐑",
-                    description=(
-                        f"**{interaction.user.mention}** ne **{opt}** choose kiya, par sahi answer tha **{self.answer}**.\n"
-                        f"Agli baar aur tez! ⚡"
-                    ),
-                    color=0xEF4444,
-                    timestamp=datetime.datetime.now(datetime.timezone.utc),
-                )
-                action_txt = f"Wrong answer ({opt}) • Answer: {self.answer}"
+            emb = discord.Embed(
+                title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}",
+                description=(
+                    f"🏆 **{interaction.user.mention}** guessed it first: **{self.answer}**\n"
+                    f"⏱️ Time: `{elapsed:.1f}s` • ⚡ Speed Bonus: `+{speed_bonus} XP`\n"
+                    f"🎁 Reward: **+{xp} XP**"
+                ),
+                color=0x22C55E,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
             emb.set_thumbnail(url=interaction.user.display_avatar.url)
             emb.set_footer(text=_clean_footer(self.guild, "MC Guess"))
             try:
                 await interaction.response.edit_message(embed=emb, view=self)
             except Exception:
                 pass
-            if correct:
-                await _award_xp(interaction.user, xp, self.channel)
-
+            await _award_xp(interaction.user, xp, self.channel)
         return _cb
 
     async def on_timeout(self):
-        if self.answered:
+        if self.done:
             return
-        self.answered = True
+        self.done = True
         for item in self.children:
             item.disabled = True
         if self.message is not None:
             try:
-                E = lambda n, d: _inv_emoji(self.guild, n, d)
                 emb = discord.Embed(
-                    title=f"⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏!",
-                    description=f"Kisi ne time par answer nahi diya.\nSahi answer tha: **{self.answer}**",
+                    title="⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏!",
+                    description=f"Nobody guessed it in time.\n**Correct answer:** **{self.answer}**\nStart a new round with `/mcguess`.",
                     color=0x64748B,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc),
                 )
+                emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
                 emb.set_footer(text=_clean_footer(self.guild, "MC Guess"))
                 await self.message.edit(embed=emb, view=self)
             except Exception:
                 pass
 
 
-@app_commands.command(name="mcguess", description="Minecraft item/mob guess karo aur XP jeeto!")
+@app_commands.command(name="mcguess", description="AI-generated Minecraft guessing challenge — open to everyone!")
 async def mcguess_cmd(interaction: discord.Interaction):
     guild = interaction.guild
     if guild is None:
-        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        await interaction.response.send_message("This game can only be played inside a server.", ephemeral=True)
         return
-    answer, hint_emoji, hint_desc, category = random.choice(MC_GUESS_ITEMS)
-    pool = [x[0] for x in MC_GUESS_ITEMS if x[0] != answer]
-    wrong = random.sample(pool, 3)
-    options = [answer] + wrong
+    await interaction.response.defer()
+    answer, hint_desc, category, hint_emoji, wrong = await _ai_mcguess_question()
+    options = [answer] + list(wrong)
     random.shuffle(options)
-    E = lambda n, d: _inv_emoji(guild, n, d)
-    emb = discord.Embed(
-        title=f"⛏️ 𝐌𝐂 𝐆𝐔𝐄𝐒𝐒 𝐂𝐇𝐀𝐋𝐋𝐄𝐍𝐆𝐄 {E('heart_rainbow', '💖')}",
-        description=(
-            f"**Hint:** {hint_emoji} {hint_desc}\n"
-            f"**Category:** `{category}`\n\n"
-            f"⏱️ **30 seconds** me sahi option choose karo — jaldi karo, zyada XP milega!"
-        ),
-        color=0x2F7CF6,
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
-    )
-    emb.set_author(name="McxBot Mini Games • MC Guess", icon_url=_ai_brand_icon())
-    emb.set_footer(text=_clean_footer(guild, "MC Guess • +15 XP + Speed Bonus"))
-    view = MCGuessView(guild, interaction.user.id, answer, options, hint_emoji, hint_desc, category, time.time(), interaction.channel)
+    view = MCGuessView(guild, answer, options, hint_emoji, hint_desc, category, time.time(), interaction.channel)
     try:
-        await interaction.response.send_message(embed=emb, view=view)
-        view.message = await interaction.original_response()
+        view.message = await interaction.followup.send(embed=view._question_embed(), view=view, wait=True)
     except Exception as e:
         print(f"[!] mcguess failed: {e}", flush=True)
 
