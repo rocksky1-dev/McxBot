@@ -91,6 +91,7 @@ MUTE_STEPS = [
     (1, 5 * 60, "5 minutes"),
     (2, 10 * 60, "10 minutes"),
     (3, 24 * 60 * 60, "1 day"),
+    (4, 7 * 24 * 60 * 60, "7 days"),
 ]
 FLOOD_WINDOW = 6.0
 FLOOD_LIMIT = 7
@@ -935,8 +936,29 @@ def _is_reply_to_bot(message: discord.Message, client) -> bool:
         return False
 
 
+_AI_MENTION_TIMES: dict[int, deque] = defaultdict(deque)
+
+
+def _ai_mention_spam(message: discord.Message) -> bool:
+    """True if a normal member is spamming AI mentions/replies (nuisance behaviour)."""
+    guild = message.guild
+    member = message.author if isinstance(message.author, discord.Member) else (guild.get_member(message.author.id) if guild else None)
+    if member is None or _is_staff(member):
+        return False
+    now = time.time()
+    dq = _AI_MENTION_TIMES[message.author.id]
+    dq.append(now)
+    while dq and now - dq[0] > 60.0:
+        dq.popleft()
+    return len(dq) >= 5
+
+
 async def _handle_ai_mention(message: discord.Message, client):
     if not ai_configured():
+        return
+    if _ai_mention_spam(message):
+        _AI_MENTION_TIMES[message.author.id].clear()
+        await _apply_violation(message, "AI spam / excessive mentions")
         return
     now = time.time()
     if now - _AI_COOLDOWN.get(message.author.id, 0) < 3.0:
@@ -4238,6 +4260,18 @@ def create_bot(privileged: bool):
                     return
             except Exception as e:
                 print(f"[!] invite guard error: {e}", flush=True)
+            # Abuse / AI mention spam protection must run before AI reply so abusers get timed out.
+            if STATE.get("enabled", True):
+                author_m = message.author if isinstance(message.author, discord.Member) else message.guild.get_member(message.author.id)
+                if author_m is not None and not _is_staff(author_m):
+                    raw_content = (message.content or "").lower().translate(LEET_MAP)
+                    norm_content = re.sub(r"(.)\1{2,}", r"\1", raw_content)
+                    hit = ABUSE_PATTERN.search(raw_content) or ABUSE_PATTERN.search(norm_content)
+                    mentions_bot = bool(client.user and (client.user in message.mentions or _is_reply_to_bot(message, client)))
+                    if hit:
+                        label = "Abusive language towards AI" if mentions_bot else "Abusive language"
+                        await _apply_violation(message, f"{label} (`{hit.group(0)}`)")
+                        return
             if _asks_about_mcx(message, message.guild):
                 await _handle_mcx_identity_question(message)
                 return
