@@ -2846,8 +2846,6 @@ def _xplb_embed(guild, caller, rows: list | None = None) -> discord.Embed:
 
     top = rows[:10]
     caller_id = str(getattr(caller, "id", ""))
-    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
-    lines = []
     caller_rank = None
     caller_row = None
     for i, r in enumerate(rows):
@@ -2855,32 +2853,37 @@ def _xplb_embed(guild, caller, rows: list | None = None) -> discord.Embed:
             caller_rank = i + 1
             caller_row = r
             break
+
+    def _name(r):
+        if r["member"] is not None:
+            return r["member"].display_name[:20]
+        return f"User {r['uid'][-4:]}"
+
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = []
     for i, r in enumerate(top):
-        medal = medals.get(i, f"`#{i + 1}`")
-        who = r["member"].mention if r["member"] is not None else f"<@{r['uid']}>"
-        bar, pct = _xp_progress_bar(r["xp_in"], r["need"], 10)
+        rank_txt = medals.get(i, f"`#{i + 1}`")
         you = "  **◀ YOU**" if r["uid"] == caller_id else ""
         lines.append(
-            f"{medal} {who} — **Level {r['level']}**{you}\n"
-            f"　`{r['xp']:,} XP` • `{bar}` **{pct}%**"
+            f"{rank_txt} **{_name(r)}**  •  `Lv. {r['level']}`  •  `{r['xp']:,} XP`{you}"
         )
     desc = "\n".join(lines)
     if caller_rank is not None and caller_rank > 10 and caller_row is not None:
-        bar, pct = _xp_progress_bar(caller_row["xp_in"], caller_row["need"], 10)
-        who = caller_row["member"].mention if caller_row["member"] is not None else f"<@{caller_row['uid']}>"
         desc += (
-            "\n\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            "\n\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
             f"{active_ic} **𝐘𝐎𝐔𝐑 𝐑𝐀𝐍𝐊**\n"
-            f"`#{caller_rank}` {who} — **Level {caller_row['level']}**\n"
-            f"　`{caller_row['xp']:,} XP` • `{bar}` **{pct}%** to Level {caller_row['level'] + 1}"
+            f"`#{caller_rank}` **{_name(caller_row)}**  •  `Lv. {caller_row['level']}`  •  `{caller_row['xp']:,} XP`"
         )
     emb = discord.Embed(
-        title=f"{top_ic} 𝐗𝐏 𝐋𝐄𝐀𝐃𝐄𝐑𝐁𝐎𝐀𝐑𝐃 — 𝐓𝐎𝐏 𝟏𝟎",
+        title=f"{top_ic} 𝐗𝐏 𝐋𝐄𝐀𝐃𝐄𝐑𝐁𝐎𝐀𝐑𝐃",
         description=desc[:4000],
         color=0xFACC15,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     emb.set_author(name="MCXSUPERX • XP System", icon_url=_ai_brand_icon())
+    emb.add_field(name="Ranked By", value="Total XP", inline=True)
+    emb.add_field(name="Players", value=f"`{len(rows)}`", inline=True)
+    emb.add_field(name="Shown", value="`Top 10`", inline=True)
     if caller is not None:
         try:
             emb.set_thumbnail(url=caller.display_avatar.url)
@@ -2901,7 +2904,6 @@ def _xplb_embed(guild, caller, rows: list | None = None) -> discord.Embed:
     else:
         emb.set_footer(text=_clean_footer(guild, "Ranked by total XP"))
     return emb
-
 
 class LevelGroup(app_commands.Group):
     def __init__(self):
@@ -5650,7 +5652,6 @@ def create_bot(privileged: bool):
     tree.add_command(MinecraftGroup())
     tree.add_command(ModGroup())
     tree.add_command(GiveawayGroup())
-    tree.add_command(LevelGroup())
     tree.add_command(TicketGroup())
     tree.add_command(mcguess_cmd)
     tree.add_command(truefalse_cmd)
