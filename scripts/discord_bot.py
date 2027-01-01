@@ -88,14 +88,19 @@ LEET_MAP = str.maketrans({
 })
 
 MUTE_STEPS = [
-    (1, 5 * 60, "5 minutes"),
-    (2, 10 * 60, "10 minutes"),
-    (3, 24 * 60 * 60, "1 day"),
-    (4, 7 * 24 * 60 * 60, "7 days"),
+    (1, 0, "Warning"),
+    (2, 5 * 60, "5 minutes"),
+    (3, 10 * 60, "10 minutes"),
+    (4, 30 * 60, "30 minutes"),
+    (5, 24 * 60 * 60, "1 day"),
 ]
 FLOOD_WINDOW = 6.0
 FLOOD_LIMIT = 7
+DUP_WINDOW = 30.0
+DUP_LIMIT = 3
 VIOLATION_RESET = 24 * 60 * 60
+IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+_dup_times: dict[int, deque] = defaultdict(deque)
 
 LIMITED = False
 STATE = {}
@@ -160,6 +165,33 @@ def _next_mute(count: int):
         if count <= threshold:
             return seconds, label
     return MUTE_STEPS[-1][1], MUTE_STEPS[-1][2]
+
+
+def _violation_day() -> str:
+    """Daily reset key (midnight IST)."""
+    return datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d")
+
+
+def _violation_record(uid: str) -> dict:
+    rec = STATE.setdefault("violations", {}).get(uid, {"count": 0, "last": 0})
+    today = _violation_day()
+    if rec.get("day") != today:
+        rec = {"count": 0, "last": 0, "day": today}
+    rec["day"] = today
+    return rec
+
+
+def _is_duplicate_spam(message: discord.Message) -> bool:
+    text = re.sub(r"\s+", " ", (message.content or "").strip().lower())
+    if len(text) < 4:
+        return False
+    now = time.time()
+    dq = _dup_times[message.author.id]
+    dq.append((now, text))
+    while dq and now - dq[0][0] > DUP_WINDOW:
+        dq.popleft()
+    same = sum(1 for _, t in dq if t == text)
+    return same >= DUP_LIMIT
 
 
 
@@ -236,50 +268,61 @@ async def _apply_violation(message: discord.Message, reason: str):
         return None
     now = time.time()
     uid = str(member.id)
-    rec = STATE["violations"].get(uid, {"count": 0, "last": 0})
-    if now - rec.get("last", 0) > VIOLATION_RESET:
-        rec["count"] = 0
+    STATE.setdefault("violations", {})
+    rec = _violation_record(uid)
     rec["count"] = int(rec.get("count", 0)) + 1
     rec["last"] = now
     STATE["violations"][uid] = rec
     save_state(STATE)
 
     seconds, label = _next_mute(rec["count"])
-    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
-    try:
-        await member.timeout(until, reason=f"AutoMod: {reason} (violation #{rec['count']})")
-    except Exception as e:
-        print(f"[!] timeout failed for {member}: {e}", flush=True)
-        return None
+    is_warning = seconds <= 0
 
+    # Always delete the offending message first.
     try:
         await message.delete()
     except Exception:
         pass
 
+    if not is_warning:
+        until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+        try:
+            await member.timeout(until, reason=f"AutoMod: {reason} (violation #{rec['count']})")
+        except Exception as e:
+            print(f"[!] timeout failed for {member}: {e}", flush=True)
+
+    action_txt = (
+        f"Warning (no mute) • Violation #{rec['count']}"
+        if is_warning
+        else f"Timeout {label} • Violation #{rec['count']}"
+    )
     embed = _mod_alert_embed(
         message.guild,
-        title="AutoMod Action",
-        color=0xE74C3C,
+        title="AutoMod Warning" if is_warning else "AutoMod Action",
+        color=0xF59E0B if is_warning else 0xE74C3C,
         member=member,
         reason=reason,
-        action=f"Timeout {label} • Violation #{rec['count']}",
+        action=action_txt,
         channel=message.channel,
         proof=message.content or "(attachment only)",
         jump_url=getattr(message, "jump_url", ""),
         attachments=[a.url for a in (message.attachments or [])][:3],
     )
     await _modlog(message.guild, embed)
+
     try:
+        if is_warning:
+            note_txt = f"⚠️ {member.mention} — **Warning!** {reason}. Agli baar mute lagega."
+        else:
+            note_txt = f"🔇 {member.mention} — **{label}** mute. {reason}"
         note = await message.channel.send(
-            f"🔇 {member.mention} — **{label}** mute. {reason}",
+            note_txt,
             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
         )
         asyncio.create_task(_delete_note_later(note))
     except Exception:
         pass
     return seconds, label, rec["count"]
-
 
 def rest_sync_member_roles() -> int:
     """Role sync via REST (works even without Server Members intent)."""
@@ -457,12 +500,13 @@ class AutoModGroup(app_commands.Group):
             title="🛡️ AutoMod — ON",
             description=(
                 "Abuse/spam monitor active hai.\n\n"
-                "**Escalation:**\n"
-                "• 1st violation → 🔇 **5 minutes** mute\n"
-                "• 2nd violation → 🔇 **10 minutes** mute\n"
-                "• 3rd+ violation → 🔇 **1 day** mute\n"
-                "• 24h bina violation ke count reset ho jata hai\n\n"
-                "Spam/flood aur abusive words dono detect honge."
+                "**Escalation (daily reset at midnight IST):**\n"
+                "• 1st violation → ⚠️ **Public warning** (message delete, no mute)\n"
+                "• 2nd violation → 🔇 **5 minutes** mute\n"
+                "• 3rd violation → 🔇 **10 minutes** mute\n"
+                "• 4th violation → 🔇 **30 minutes** mute\n"
+                "• 5th+ violation → 🔇 **1 day** mute (final)\n\n"
+                "Abusive words, copy-paste spam aur flood sab detect honge."
             ),
             color=0x2ECC71,
         )
@@ -487,20 +531,21 @@ class AutoModGroup(app_commands.Group):
     async def automod_status(self, interaction: discord.Interaction):
         enabled = STATE.get("enabled", True)
         viols = STATE.get("violations", {})
+        today_key = _violation_day()
         active = [
             (uid, rec) for uid, rec in viols.items()
-            if time.time() - rec.get("last", 0) <= VIOLATION_RESET
+            if rec.get("day") == today_key
         ]
         embed = discord.Embed(
             title="🛡️ AutoMod Status",
             color=0x2ECC71 if enabled else 0x95A5A6,
         )
         embed.add_field(name="State", value="✅ ON" if enabled else "🛑 OFF", inline=True)
-        embed.add_field(name="Active Violations (24h)", value=str(len(active)), inline=True)
+        embed.add_field(name="Today's Violations", value=str(len(active)), inline=True)
         embed.add_field(name="Flood Limit", value=f"{FLOOD_LIMIT} msgs / {int(FLOOD_WINDOW)}s", inline=True)
         embed.add_field(
             name="Escalation",
-            value="1st → 5 min • 2nd → 10 min • 3rd+ → 1 day",
+            value="1st → Warning • 2nd → 5m • 3rd → 10m • 4th → 30m • 5th+ → 1 day",
             inline=False,
         )
         if active:
@@ -596,22 +641,21 @@ def rest_apply_violation(api: DiscordAPI, guild_id: str, channel_id: str, messag
                          user_id: str, reason: str):
     now = time.time()
     uid = str(user_id)
-    rec = STATE["violations"].get(uid, {"count": 0, "last": 0})
-    if now - rec.get("last", 0) > VIOLATION_RESET:
-        rec["count"] = 0
+    rec = _violation_record(uid)
     rec["count"] = int(rec.get("count", 0)) + 1
     rec["last"] = now
     STATE["violations"][uid] = rec
     save_state(STATE)
     seconds, label = _rest_next_mute(rec["count"])
-    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
-    try:
-        api.request("PATCH", f"/guilds/{guild_id}/members/{user_id}", {
-            "communication_disabled_until": until.isoformat(),
-        })
-    except Exception as e:
-        print(f"[!] REST timeout failed for {user_id}: {e}", flush=True)
-        return None
+    is_warning = seconds <= 0
+    if not is_warning:
+        until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+        try:
+            api.request("PATCH", f"/guilds/{guild_id}/members/{user_id}", {
+                "communication_disabled_until": until.isoformat(),
+            })
+        except Exception as e:
+            print(f"[!] REST timeout failed for {user_id}: {e}", flush=True)
     try:
         api.request("DELETE", f"/channels/{channel_id}/messages/{message_id}")
     except Exception:
@@ -628,15 +672,15 @@ def rest_apply_violation(api: DiscordAPI, guild_id: str, channel_id: str, messag
         if modlog:
             api.request("POST", f"/channels/{modlog}/messages", {
                 "embeds": [{
-                    "title": "🔨 AutoMod Action",
-                    "description": f"<@{user_id}> was muted for **{label}**.",
-                    "color": 0xE74C3C,
+                    "title": "⚠️ AutoMod Warning" if is_warning else "🔨 AutoMod Action",
+                    "description": (f"<@{user_id}> — warning issued." if is_warning else f"<@{user_id}> was muted for **{label}**."),
+                    "color": 0xF59E0B if is_warning else 0xE74C3C,
                     "fields": [
                         {"name": "Reason", "value": reason[:1000], "inline": True},
                         {"name": "Violation", "value": f"#{rec['count']}", "inline": True},
-                        {"name": "Duration", "value": label, "inline": True},
+                        {"name": "Action", "value": "Warning" if is_warning else label, "inline": True},
                     ],
-                    "footer": {"text": "MCXSUPERX AutoMod • Made by RockSky1"},
+                    "footer": {"text": "McxBot AI • Powered By RockSky1"},
                 }]
             })
     except Exception as e:
@@ -652,6 +696,7 @@ class RestAutoModPoller:
         self.last_ids: dict[str, str] = {}
         self.primed = False
         self.user_times: dict[str, deque] = defaultdict(deque)
+        self.dup_times: dict[str, deque] = defaultdict(deque)
 
     async def init(self, api: DiscordAPI, guild_id: str):
         try:
@@ -707,9 +752,18 @@ class RestAutoModPoller:
                     dq.append(now)
                     while dq and now - dq[0] > FLOOD_WINDOW:
                         dq.popleft()
+                    dup = self.dup_times.setdefault(uid, deque())
+                    dtext = re.sub(r"\s+", " ", content.strip().lower())
+                    if len(dtext) >= 4:
+                        dup.append((now, dtext))
+                    while dup and now - dup[0][0] > DUP_WINDOW:
+                        dup.popleft()
                     if len(dq) >= FLOOD_LIMIT:
                         dq.clear()
                         reason = "Spam / flood (बहुत जल्दी messages)"
+                    elif len(dtext) >= 4 and sum(1 for _, t in dup if t == dtext) >= DUP_LIMIT:
+                        dup.clear()
+                        reason = "Copy-paste spam (same message repeated)"
                     else:
                         lc = content.lower().translate(LEET_MAP)
                         norm = re.sub(r"(.)\1{2,}", r"\1", lc)
@@ -4430,6 +4484,13 @@ def create_bot(privileged: bool):
             if STATE.get("enabled", True):
                 author_m = message.author if isinstance(message.author, discord.Member) else message.guild.get_member(message.author.id)
                 if author_m is not None and not _is_staff(author_m):
+                    try:
+                        if _is_duplicate_spam(message):
+                            _dup_times[message.author.id].clear()
+                            await _apply_violation(message, "Copy-paste spam (same message repeated)")
+                            return
+                    except Exception as e:
+                        print(f"[!] duplicate spam check error: {e}", flush=True)
                     raw_content = (message.content or "").lower().translate(LEET_MAP)
                     norm_content = re.sub(r"(.)\1{2,}", r"\1", raw_content)
                     hit = ABUSE_PATTERN.search(raw_content) or ABUSE_PATTERN.search(norm_content)
