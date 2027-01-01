@@ -1258,6 +1258,18 @@ async def _handle_boost(guild, member):
 
 
 _YT_ID_CACHE: dict[str, str] = {}
+_YT_WATCHED_CHANNELS: set[str] = set()
+_YT_PRIMARY_CHANNEL: str = ""
+_YT_PROCESS_LOCK: Optional[asyncio.Lock] = None
+_YT_WEBSUB_LAST: float = 0.0
+_BOT_CLIENT = None
+
+
+def _yt_lock() -> asyncio.Lock:
+    global _YT_PROCESS_LOCK
+    if _YT_PROCESS_LOCK is None:
+        _YT_PROCESS_LOCK = asyncio.Lock()
+    return _YT_PROCESS_LOCK
 _YT_YTDLP_HANDLES = (
     "https://www.youtube.com/@MCxSUPERx-1M",
     "https://www.youtube.com/@mcxsuperx",
@@ -1330,17 +1342,8 @@ async def _resolve_yt_source(source: str) -> str:
     return ""
 
 
-async def _fetch_yt_feed(channel_id: str) -> list[dict]:
-    import aiohttp
+def _parse_yt_feed(text: str) -> list[dict]:
     import xml.etree.ElementTree as ET
-    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
-    headers = {"User-Agent": "Mozilla/5.0 McxBot/1.0", "Accept": "application/atom+xml, application/xml, text/xml"}
-    timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
-        async with sess.get(url) as resp:
-            if resp.status >= 400:
-                raise RuntimeError(f"YouTube feed HTTP {resp.status}")
-            text = await resp.text()
     root = ET.fromstring(text)
     ns = {
         "atom": "http://www.w3.org/2005/Atom",
@@ -1356,6 +1359,7 @@ async def _fetch_yt_feed(channel_id: str) -> list[dict]:
         author_el = entry.find("atom:author/atom:name", ns)
         thumb_el = entry.find("media:group/media:thumbnail", ns)
         desc_el = entry.find("media:group/media:description", ns)
+        chan_el = entry.find("yt:channelId", ns)
         vid = (vid_el.text if vid_el is not None else "") or ""
         if not vid:
             continue
@@ -1367,8 +1371,162 @@ async def _fetch_yt_feed(channel_id: str) -> list[dict]:
             "author": (author_el.text if author_el is not None else "MCXSUPERX") or "MCXSUPERX",
             "thumbnail": (thumb_el.get("url") if thumb_el is not None else f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"),
             "description": (desc_el.text if desc_el is not None else "") or "",
+            "channel_id": ((chan_el.text if chan_el is not None else "") or "").strip(),
         })
     return out
+
+
+async def _fetch_yt_feed(channel_id: str) -> list[dict]:
+    import aiohttp
+    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "Accept": "application/atom+xml, application/xml, text/xml",
+        "Cache-Control": "no-cache, no-store, max-age=0",
+        "Pragma": "no-cache",
+    }
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+        async with sess.get(url, params={"_": str(int(time.time()))}) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"YouTube feed HTTP {resp.status}")
+            text = await resp.text()
+    return _parse_yt_feed(text)
+
+
+def _yt_published_dt(video: dict):
+    raw = str(video.get("published") or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _yt_is_fresh(video: dict, max_age_hours: float = 24.0) -> bool:
+    dt = _yt_published_dt(video)
+    if dt is None:
+        return True
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        age = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds()
+        return -300 <= age <= max_age_hours * 3600
+    except Exception:
+        return True
+
+
+async def _yt_process_channel_videos(client, cid: str, videos: list[dict]) -> None:
+    """Post only the newest genuinely-new video for a watched channel. Never dump old backlog."""
+    if not videos:
+        return
+    async with _yt_lock():
+        guild = client.get_guild(GUILD_ID) if client is not None else None
+        if guild is None:
+            return
+        state = STATE
+        store = state.setdefault("yt_last_video_ids", {})
+        last_id = str(store.get(cid) or "")
+        if not last_id and _YT_PRIMARY_CHANNEL and cid == _YT_PRIMARY_CHANNEL:
+            last_id = str(state.get("yt_last_video_id") or "")
+        if not last_id:
+            store[cid] = videos[0]["id"]
+            if not _YT_PRIMARY_CHANNEL or cid == _YT_PRIMARY_CHANNEL:
+                state["yt_last_video_id"] = videos[0]["id"]
+            save_state(state)
+            print(f"[YT] Baseline set for {cid}: {videos[0]['id']}", flush=True)
+            return
+        new_videos = []
+        for v in videos:
+            if str(v.get("id")) == last_id:
+                break
+            if v.get("channel_id") and v.get("channel_id") != cid:
+                continue
+            new_videos.append(v)
+        if not new_videos:
+            return
+        video = new_videos[0]  # ONLY the newest upload — prevents random/old backlog spam
+        if not _yt_is_fresh(video, 24.0):
+            store[cid] = videos[0]["id"]
+            save_state(state)
+            print(f"[YT] Skipped old backlog video for {cid}: {video.get('id')} ({video.get('published')})", flush=True)
+            return
+        channel = _find_new_videos_channel(guild)
+        if channel is None:
+            print("[!] YouTube notifier: New Videos channel not found", flush=True)
+            return
+        try:
+            await _send_yt_notification(guild, channel, video)
+        except Exception as e:
+            print(f"[!] YT notify send failed: {e}", flush=True)
+            return
+        store[cid] = videos[0]["id"]
+        if not _YT_PRIMARY_CHANNEL or cid == _YT_PRIMARY_CHANNEL:
+            state["yt_last_video_id"] = videos[0]["id"]
+        save_state(state)
+
+
+def _yt_websub_callback_url() -> str:
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if not base:
+        return ""
+    return base + "/youtube/callback"
+
+
+async def _yt_ensure_websub(channel_ids: list[str], force: bool = False) -> None:
+    global _YT_WEBSUB_LAST
+    cb = _yt_websub_callback_url()
+    if not cb:
+        return
+    now = time.time()
+    if not force and now - _YT_WEBSUB_LAST < 43200:
+        return
+    _YT_WEBSUB_LAST = now
+    try:
+        import aiohttp
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            for cid in channel_ids:
+                data = {
+                    "hub.callback": cb,
+                    "hub.topic": f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}",
+                    "hub.mode": "subscribe",
+                    "hub.verify": "async",
+                    "hub.lease_seconds": "432000",
+                }
+                try:
+                    async with sess.post("https://pubsubhubbub.appspot.com/subscribe", data=data) as resp:
+                        print(f"[YT] WebSub subscribe {cid}: HTTP {resp.status}", flush=True)
+                except Exception as e:
+                    print(f"[!] WebSub subscribe failed for {cid}: {e}", flush=True)
+    except Exception as e:
+        print(f"[!] WebSub error: {e}", flush=True)
+
+
+async def _yt_handle_push(xml_text: str) -> None:
+    """Handle instant YouTube PubSubHubbub push notification."""
+    try:
+        videos = _parse_yt_feed(xml_text)
+    except Exception as e:
+        print(f"[!] YouTube push parse failed: {e}", flush=True)
+        return
+    if not videos:
+        return
+    client = _BOT_CLIENT
+    if client is None or not _YT_WATCHED_CHANNELS:
+        return
+    grouped: dict[str, list[dict]] = {}
+    for v in videos:
+        cid = str(v.get("channel_id") or "").strip()
+        if not cid or cid not in _YT_WATCHED_CHANNELS:
+            continue
+        grouped.setdefault(cid, []).append(v)
+    for cid, vids in grouped.items():
+        try:
+            await _yt_process_channel_videos(client, cid, vids)
+        except Exception as e:
+            print(f"[!] YouTube push process error: {e}", flush=True)
 
 
 def _find_new_videos_channel(guild):
@@ -1494,10 +1652,11 @@ async def _send_yt_notification(guild, channel, video):
 
 
 async def _yt_video_notifier(client):
-    """Poll all MCXSUPERX YouTube channels and post new videos with @everyone + Watch button."""
-    interval = max(60, int(os.environ.get("YOUTUBE_POLL_SECONDS", "300")))
+    """Instant YouTube notifier: WebSub push + fast RSS fallback poll."""
+    global _YT_PRIMARY_CHANNEL
+    interval = max(20, int(os.environ.get("YOUTUBE_POLL_SECONDS", "45")))
     await client.wait_until_ready()
-    await asyncio.sleep(8)
+    await asyncio.sleep(5)
     channels_to_watch: list[str] = []
     for src in _yt_sources():
         cid = await _resolve_yt_source(src)
@@ -1506,51 +1665,28 @@ async def _yt_video_notifier(client):
     if not channels_to_watch:
         print("[!] YouTube notifier OFF: could not resolve any channel ID (set YOUTUBE_CHANNELS in env)", flush=True)
         return
-    print(f"[+] YouTube video notifier: ON (every {interval}s, channels: {', '.join(channels_to_watch)})", flush=True)
+    _YT_WATCHED_CHANNELS.clear()
+    _YT_WATCHED_CHANNELS.update(channels_to_watch)
+    _YT_PRIMARY_CHANNEL = channels_to_watch[0]
+    print(f"[+] YouTube video notifier: ON (WebSub push + RSS every {interval}s, channels: {', '.join(channels_to_watch)})", flush=True)
+    await _yt_ensure_websub(channels_to_watch, force=True)
     while not client.is_closed():
         try:
             guild = client.get_guild(GUILD_ID)
-            if guild is None:
-                await asyncio.sleep(interval)
-                continue
-            for cid in list(channels_to_watch):
-                try:
-                    videos = await _fetch_yt_feed(cid)
-                except Exception as e:
-                    print(f"[!] YT feed error for {cid}: {e}", flush=True)
-                    continue
-                if not videos:
-                    continue
-                state = STATE
-                store = state.setdefault("yt_last_video_ids", {})
-                last_id = str(store.get(cid) or "")
-                # migrate single-channel key
-                if not last_id and cid == channels_to_watch[0]:
-                    last_id = str(state.get("yt_last_video_id") or "")
-                if not last_id:
-                    store[cid] = videos[0]["id"]
-                    state["yt_last_video_id"] = videos[0]["id"]
-                    save_state(state)
-                    print(f"[YT] Baseline set for {cid}: {videos[0]['id']}", flush=True)
-                    continue
-                new_videos = []
-                for v in videos:
-                    if v["id"] == last_id:
-                        break
-                    new_videos.append(v)
-                if new_videos:
-                    channel = _find_new_videos_channel(guild)
-                    if channel is None:
-                        print("[!] YouTube notifier: New Videos channel not found", flush=True)
-                    else:
-                        for v in reversed(new_videos[:3]):
-                            try:
-                                await _send_yt_notification(guild, channel, v)
-                            except Exception as e:
-                                print(f"[!] YT notify send failed: {e}", flush=True)
-                    store[cid] = videos[0]["id"]
-                    state["yt_last_video_id"] = videos[0]["id"]
-                    save_state(state)
+            if guild is not None:
+                for cid in list(channels_to_watch):
+                    try:
+                        videos = await _fetch_yt_feed(cid)
+                    except Exception as e:
+                        print(f"[!] YT feed error for {cid}: {e}", flush=True)
+                        continue
+                    if not videos:
+                        continue
+                    try:
+                        await _yt_process_channel_videos(client, cid, videos)
+                    except Exception as e:
+                        print(f"[!] YT process error for {cid}: {e}", flush=True)
+            await _yt_ensure_websub(channels_to_watch)
         except Exception as e:
             print(f"[!] YouTube notifier error: {e}", flush=True)
         await asyncio.sleep(interval)
@@ -7315,9 +7451,25 @@ async def _health_server():
     async def ok(_request):
         return web.Response(text="MCX BOT is alive ✅")
 
+    async def yt_callback(request):
+        if request.method == "GET":
+            challenge = request.query.get("hub.challenge")
+            if challenge:
+                print(f"[YT] WebSub verified: mode={request.query.get('hub.mode')} topic={request.query.get('hub.topic')}", flush=True)
+                return web.Response(text=challenge, status=200, content_type="text/plain")
+            return web.Response(text="missing challenge", status=400)
+        try:
+            body = await request.read()
+            text = body.decode("utf-8", "ignore")
+            asyncio.create_task(_yt_handle_push(text))
+        except Exception as e:
+            print(f"[!] YouTube callback error: {e}", flush=True)
+        return web.Response(text="OK", status=200)
+
     app = web.Application()
     app.router.add_get("/", ok)
     app.router.add_get("/health", ok)
+    app.router.add_route("*", "/youtube/callback", yt_callback)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
@@ -7342,6 +7494,8 @@ def main():
             flush=True,
         )
     bot = create_bot(privileged)
+    global _BOT_CLIENT
+    _BOT_CLIENT = bot
 
     async def _run():
         asyncio.create_task(_health_server())
