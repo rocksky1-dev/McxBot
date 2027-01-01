@@ -22,13 +22,18 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
 import json
 import os
 import random
 import re
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import defaultdict, deque
+from typing import Optional
 
 import discord
 from discord import app_commands
@@ -46,6 +51,8 @@ from mcx_ai import (  # noqa: E402
     YOUTUBE_VIDEOS,
     ai_configured,
     ai_model_name,
+    chat_completion,
+    clean_final_reply,
     analyze_messages_for_moderation,
     compact as ai_compact,
     extract_id,
@@ -1915,6 +1922,1903 @@ class InviteGroup(app_commands.Group):
         await interaction.followup.send(embed=pages[0], view=view)
 
 
+# ---------------------------------------------------------------------------
+# Shared helpers for extra features
+# ---------------------------------------------------------------------------
+def _http_get_json(url: str, timeout: int = 15):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "McxBot/1.0 (MCXSUPERX Discord Bot)"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return json.loads(raw)
+
+
+def _clean_footer(guild=None, extra: str = "") -> str:
+    base = "McxBot AI • Powered By RockSky1"
+    return f"{base} • {extra}" if extra else base
+
+
+def _staff_member(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        return None
+    m = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+    return m
+
+
+def _has_perm(member, *names) -> bool:
+    if member is None:
+        return False
+    perms = getattr(member, "guild_permissions", None)
+    if perms is None:
+        return False
+    if getattr(perms, "administrator", False):
+        return True
+    return any(bool(getattr(perms, n, False)) for n in names)
+
+
+def _can_manage_mod(member, perm: str) -> bool:
+    if member is None:
+        return False
+    if member.id == getattr(member.guild, "owner_id", None):
+        return True
+    if _is_ai_staff(member):
+        return True
+    return _has_perm(member, perm)
+
+
+def _can_act_on(interaction: discord.Interaction, target: discord.Member):
+    guild = interaction.guild
+    actor = _staff_member(interaction)
+    if actor is None or guild is None:
+        return False, "Ye command sirf server me chalegi."
+    if target is None:
+        return False, "User nahi mila."
+    if target.id == guild.owner_id:
+        return False, "Server owner par action nahi le sakte."
+    if target.id == actor.id:
+        return False, "Khud par action nahi le sakte."
+    if target.id == interaction.client.user.id:
+        return False, "Bot par action nahi le sakte."
+    if getattr(target, "top_role", None) and getattr(actor, "top_role", None):
+        if actor.id != guild.owner_id and actor.top_role.position <= target.top_role.position:
+            return False, "Is user ka role aapke role se upar ya barabar hai."
+    me = guild.me
+    if me and target.top_role and me.top_role.position <= target.top_role.position:
+        return False, "Bot ka role is user ke role se neeche hai, pehle bot role upar karo."
+    return True, ""
+
+
+def _parse_duration(text: str):
+    """Parse 30s / 10m / 2h / 1d style duration -> seconds or None."""
+    if not text:
+        return None
+    m = re.fullmatch(r"\s*(\d+)\s*([smhdw])\s*", str(text).lower())
+    if not m:
+        return None
+    n = int(m.group(1))
+    unit = m.group(2)
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+    seconds = n * mult
+    if seconds <= 0:
+        return None
+    return seconds
+
+
+def _fmt_duration(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        h, rem = divmod(seconds, 3600)
+        m = rem // 60
+        return f"{h}h {m}m" if m else f"{h}h"
+    d, rem = divmod(seconds, 86400)
+    h = rem // 3600
+    return f"{d}d {h}h" if h else f"{d}d"
+
+
+# ---------------------------------------------------------------------------
+# Minecraft Lookup (Java + Bedrock + Server status)
+# ---------------------------------------------------------------------------
+def _java_uuid_dashed(raw: str) -> str:
+    raw = (raw or "").replace("-", "")
+    if len(raw) != 32:
+        return raw
+    return f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}"
+
+
+def _mc_fetch_java(username: str):
+    url = "https://api.mojang.com/users/profiles/minecraft/" + urllib.parse.quote(username)
+    return _http_get_json(url)
+
+
+def _mc_fetch_bedrock(gamertag: str):
+    xuid_url = "https://api.geysermc.org/v2/xbox/xuid/" + urllib.parse.quote(gamertag)
+    xdata = _http_get_json(xuid_url)
+    xuid = str(xdata.get("xuid") or "").strip()
+    if not xuid:
+        raise ValueError("XUID not found")
+    name = gamertag
+    try:
+        gdata = _http_get_json("https://api.geysermc.org/v2/xbox/gamertag/" + xuid)
+        name = gdata.get("gamertag") or gamertag
+    except Exception:
+        pass
+    return {"gamertag": name, "xuid": xuid}
+
+
+def _mc_fetch_server(address: str, edition: str):
+    base = "https://api.mcsrvstat.us"
+    if edition == "bedrock":
+        url = f"{base}/bedrock/3/{urllib.parse.quote(address)}"
+    else:
+        url = f"{base}/3/{urllib.parse.quote(address)}"
+    return _http_get_json(url)
+
+
+class MinecraftGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="mc", description="Minecraft lookup — Java, Bedrock aur server status")
+
+    @app_commands.command(name="java", description="Minecraft Java player profile lookup")
+    @app_commands.describe(username="Minecraft Java username (IGN)")
+    async def java_cmd(self, interaction: discord.Interaction, username: str):
+        await interaction.response.defer()
+        guild = interaction.guild
+        username = username.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", username):
+            await interaction.followup.send("❌ Valid Java username do (1-16 letters/numbers/underscore).", ephemeral=True)
+            return
+        try:
+            data = await asyncio.to_thread(_mc_fetch_java, username)
+        except urllib.error.HTTPError as e:
+            if e.code in (204, 404):
+                data = None
+            else:
+                await interaction.followup.send(f"❌ Mojang API error (HTTP {e.code}). Thodi der baad try karo.", ephemeral=True)
+                return
+        except Exception as e:
+            await interaction.followup.send(f"❌ Mojang API reach nahi hua: {e}", ephemeral=True)
+            return
+        if not data or not data.get("id"):
+            embed = discord.Embed(
+                title="❌ Java Player Not Found",
+                description=f"`{username}` naam ka koi Minecraft Java account nahi mila.",
+                color=0xEF4444,
+            )
+            embed.set_footer(text=_clean_footer(guild))
+            await interaction.followup.send(embed=embed)
+            return
+        name = data.get("name") or username
+        uuid_raw = data.get("id")
+        uuid = _java_uuid_dashed(uuid_raw)
+        avatar = f"https://mc-heads.net/avatar/{uuid_raw}/256"
+        body = f"https://mc-heads.net/body/{uuid_raw}/256"
+        verified = _inv_emoji(guild, "a_verified", "✅")
+        link_ic = _inv_emoji(guild, "a_link", "🔗")
+        embed = discord.Embed(
+            title=f"{verified} Java Player Lookup",
+            description=f"**{name}**\n{link_ic} [NameMC Profile](https://namemc.com/profile/{uuid_raw})",
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_author(name="Minecraft Lookup • Java", icon_url=avatar)
+        embed.set_thumbnail(url=avatar)
+        embed.add_field(name="Username", value=f"`{name}`", inline=True)
+        embed.add_field(name="Edition", value="`Java`", inline=True)
+        embed.add_field(name="UUID", value=f"`{uuid}`", inline=False)
+        embed.set_image(url=body)
+        embed.set_footer(text=_clean_footer(guild, "Mojang API • mc-heads.net"))
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="NameMC", style=discord.ButtonStyle.link, url=f"https://namemc.com/profile/{uuid_raw}"))
+        view.add_item(discord.ui.Button(label="Skin Download", style=discord.ButtonStyle.link, url=f"https://mc-heads.net/download/{uuid_raw}"))
+        await interaction.followup.send(embed=embed, view=view)
+
+    @app_commands.command(name="bedrock", description="Minecraft Bedrock (Xbox gamertag) player lookup")
+    @app_commands.describe(gamertag="Bedrock Xbox gamertag")
+    async def bedrock_cmd(self, interaction: discord.Interaction, gamertag: str):
+        await interaction.response.defer()
+        guild = interaction.guild
+        gamertag = gamertag.strip()
+        if not gamertag or len(gamertag) > 32:
+            await interaction.followup.send("❌ Valid Xbox gamertag do.", ephemeral=True)
+            return
+        try:
+            data = await asyncio.to_thread(_mc_fetch_bedrock, gamertag)
+        except urllib.error.HTTPError as e:
+            if e.code in (204, 404):
+                data = None
+            else:
+                await interaction.followup.send(f"❌ Geyser API error (HTTP {e.code}). Thodi der baad try karo.", ephemeral=True)
+                return
+        except Exception as e:
+            await interaction.followup.send(f"❌ Geyser API reach nahi hua ya gamertag nahi mila: {e}", ephemeral=True)
+            return
+        if not data:
+            embed = discord.Embed(
+                title="❌ Bedrock Player Not Found",
+                description=f"`{gamertag}` gamertag ka koi Bedrock/Xbox account nahi mila.",
+                color=0xEF4444,
+            )
+            embed.set_footer(text=_clean_footer(guild))
+            await interaction.followup.send(embed=embed)
+            return
+        name = data["gamertag"]
+        xuid = data["xuid"]
+        verified = _inv_emoji(guild, "a_verified", "✅")
+        link_ic = _inv_emoji(guild, "a_link", "🔗")
+        xbox_url = "https://www.xbox.com/play/user/" + urllib.parse.quote(name)
+        embed = discord.Embed(
+            title=f"{verified} Bedrock Player Lookup",
+            description=f"**{name}**\n{link_ic} [Xbox Profile]({xbox_url})",
+            color=0x22C55E,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_author(name="Minecraft Lookup • Bedrock")
+        embed.add_field(name="Gamertag", value=f"`{name}`", inline=True)
+        embed.add_field(name="Edition", value="`Bedrock`", inline=True)
+        embed.add_field(name="XUID", value=f"`{xuid}`", inline=False)
+        embed.set_footer(text=_clean_footer(guild, "GeyserMC API"))
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Xbox Profile", style=discord.ButtonStyle.link, url=xbox_url))
+        await interaction.followup.send(embed=embed, view=view)
+
+    @app_commands.command(name="server", description="Minecraft server status check (Java/Bedrock)")
+    @app_commands.describe(address="Server IP ya domain (jaise play.example.com)", edition="Edition: java ya bedrock")
+    @app_commands.choices(edition=[
+        app_commands.Choice(name="Java", value="java"),
+        app_commands.Choice(name="Bedrock", value="bedrock"),
+    ])
+    async def server_cmd(self, interaction: discord.Interaction, address: str, edition: Optional[app_commands.Choice[str]] = None):
+        await interaction.response.defer()
+        guild = interaction.guild
+        edition_val = (edition.value if edition else "java")
+        address = address.strip()
+        if not address or " " in address:
+            await interaction.followup.send("❌ Valid server address do (jaise `play.example.com`).", ephemeral=True)
+            return
+        try:
+            data = await asyncio.to_thread(_mc_fetch_server, address, edition_val)
+        except Exception as e:
+            await interaction.followup.send(f"❌ Server status fetch nahi hua: {e}", ephemeral=True)
+            return
+        if not data or not data.get("online"):
+            embed = discord.Embed(
+                title="🔴 Server Offline",
+                description=f"`{address}` ({edition_val.title()}) abhi offline hai ya reachable nahi hai.",
+                color=0xEF4444,
+            )
+            embed.set_footer(text=_clean_footer(guild, "mcsrvstat.us"))
+            await interaction.followup.send(embed=embed)
+            return
+        players = data.get("players") or {}
+        online = players.get("online", 0)
+        maxp = players.get("max", 0)
+        version = data.get("version") or "Unknown"
+        motd = ""
+        try:
+            clean = ((data.get("motd") or {}).get("clean") or [])
+            motd = "\n".join(clean)[:200]
+        except Exception:
+            pass
+        icon_file = None
+        embed = discord.Embed(
+            title="🟢 Server Online",
+            description=f"**{address}**",
+            color=0x22C55E,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_author(name=f"Minecraft Server Status • {edition_val.title()}")
+        embed.add_field(name="Players", value=f"`{online}/{maxp}`", inline=True)
+        embed.add_field(name="Version", value=f"`{version}`", inline=True)
+        embed.add_field(name="Edition", value=f"`{edition_val.title()}`", inline=True)
+        if data.get("hostname"):
+            embed.add_field(name="Hostname", value=f"`{str(data.get('hostname'))[:80]}`", inline=False)
+        if motd:
+            embed.add_field(name="MOTD", value=f"```{motd[:180]}```", inline=False)
+        try:
+            icon_b64 = data.get("icon")
+            if isinstance(icon_b64, str) and icon_b64:
+                import base64
+                raw = icon_b64.split(",", 1)[-1]
+                png = base64.b64decode(raw)
+                icon_file = discord.File(io.BytesIO(png), filename="server-icon.png")
+                embed.set_thumbnail(url="attachment://server-icon.png")
+        except Exception:
+            icon_file = None
+        embed.set_footer(text=_clean_footer(guild, "mcsrvstat.us"))
+        if icon_file is not None:
+            await interaction.followup.send(embed=embed, file=icon_file)
+        else:
+            await interaction.followup.send(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# XP / Level system
+# ---------------------------------------------------------------------------
+XP_COOLDOWN = 45
+LEVEL_EXCLUDE_HINTS = (
+    "modlog", "botcommand", "rules", "announcement", "boost", "welcome", "ticket",
+    "owner", "admin", "staff", "log", "private", "ticketlog",
+)
+LEVEL_EXCLUDE_CATEGORIES = ("staff", "admin", "owner", "mod", "log", "private", "ticket")
+POSITIVE_WORDS = {
+    "thanks", "thank", "thankyou", "welcome", "nice", "good", "great", "awesome", "amazing",
+    "helpful", "love", "gg", "congrats", "congratulations", "shabash", "badhiya", "mast",
+    "op", "cool", "sahi", "accha", "acha", "best", "epic", "legend", "bro", "bhai",
+    "dhanyavad", "shukriya", "respect", "proud", "fire", "goated",
+}
+_level_last_save = 0.0
+
+
+def _level_root() -> dict:
+    d = STATE.setdefault("levels", {})
+    d.setdefault("users", {})
+    return d
+
+
+def _level_from_xp(xp: int):
+    xp = max(0, int(xp))
+    level = 0
+    need = 100
+    remaining = xp
+    while remaining >= need and level < 500:
+        remaining -= need
+        level += 1
+        need = 100 + level * 50
+    return level, remaining, need
+
+
+def _level_user_stats(uid) -> dict:
+    rec = _level_root()["users"].get(str(uid)) or {}
+    return {"xp": int(rec.get("xp", 0)), "messages": int(rec.get("messages", 0))}
+
+
+def _level_rank(guild, uid):
+    rows = []
+    for k, rec in _level_root()["users"].items():
+        rows.append((int(rec.get("xp", 0)), str(k)))
+    rows.sort(key=lambda r: (-r[0], r[1]))
+    rank = 1
+    for i, (_, k) in enumerate(rows):
+        if k == str(uid):
+            rank = i + 1
+            break
+    else:
+        rank = len(rows) + 1
+    return rank, max(1, len(rows))
+
+
+def _level_message_xp(message: discord.Message) -> int:
+    content = (message.content or "").strip()
+    if len(content) < 4:
+        return 0
+    if content.startswith(("/", "!", ".", "?", "-")):
+        return 0
+    low = content.lower()
+    words = re.findall(r"[a-zA-Z\u0900-\u097F]+", low)
+    if not words:
+        return 0
+    xp = random.randint(5, 9)
+    if len(words) >= 6:
+        xp += 2
+    if len(words) >= 14:
+        xp += 3
+    if any(w in POSITIVE_WORDS for w in words):
+        xp += 3
+    if "?" in content:
+        xp += 1
+    if len(content) >= 25:
+        xp += 1
+    if message.attachments:
+        xp += 1
+    if content.isupper() and len(content) > 12:
+        xp = max(3, xp - 3)
+    if re.search(r"(.)\1{4,}", content):
+        xp = max(3, xp - 3)
+    return xp
+
+
+async def _send_level_up(channel, member, level, xp_in, need):
+    guild = channel.guild
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    milestone = level > 0 and level % 5 == 0
+    if milestone:
+        title = f"{E('al_party', '🎉')} MEGA LEVEL UP {E('heart_rainbow', '💖')} {E('al_party', '🎉')}"
+        desc = (
+            f"{member.mention} ne **Level {level}** cross kar liya! {E('steve_dance', '🕺')}\n"
+            f"**Bohot tagda bhai!** Aise hi positive rehna {E('a_verified', '✅')}\n\n"
+            f"**{xp_in}/{need} XP** next level ke liye."
+        )
+        color = 0xF59E0B
+    else:
+        title = f"{E('a_arrived', '✨')} LEVEL UP!"
+        desc = (
+            f"{member.mention} ab **Level {level}** pe hai {E('a_verified', '✅')}\n"
+            f"**{xp_in}/{need} XP** next level ke liye."
+        )
+        color = 0x2F7CF6
+    emb = discord.Embed(
+        title=title,
+        description=desc,
+        color=color,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_thumbnail(url=member.display_avatar.url)
+    emb.set_footer(text=_clean_footer(guild, "XP System"))
+    try:
+        await channel.send(
+            content=member.mention if milestone else None,
+            embed=emb,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        )
+    except Exception as e:
+        print(f"[!] level-up message failed: {e}", flush=True)
+
+
+async def _handle_level_message(message: discord.Message):
+    guild = message.guild
+    if guild is None or guild.id != GUILD_ID:
+        return
+    member = message.author if isinstance(message.author, discord.Member) else guild.get_member(message.author.id)
+    if member is None or member.bot:
+        return
+    cname = ai_compact(message.channel.name)
+    if any(h in cname for h in LEVEL_EXCLUDE_HINTS):
+        return
+    cat = ai_compact(message.channel.category.name) if getattr(message.channel, "category", None) else ""
+    if any(h in cat for h in LEVEL_EXCLUDE_CATEGORIES):
+        return
+    root = _level_root()
+    uid = str(member.id)
+    rec = root["users"].setdefault(uid, {"xp": 0, "messages": 0, "last_xp": 0})
+    now = time.time()
+    if now - float(rec.get("last_xp", 0)) < XP_COOLDOWN:
+        return
+    gain = _level_message_xp(message)
+    if gain <= 0:
+        return
+    old_xp = int(rec.get("xp", 0))
+    old_level, _, _ = _level_from_xp(old_xp)
+    rec["last_xp"] = now
+    rec["messages"] = int(rec.get("messages", 0)) + 1
+    rec["xp"] = old_xp + gain
+    new_level, xp_in, need = _level_from_xp(rec["xp"])
+    save_state(STATE)
+    if new_level > old_level:
+        await _send_level_up(message.channel, member, new_level, xp_in, need)
+
+
+async def _fetch_avatar_bytes(url: str):
+    try:
+        import aiohttp
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.get(url) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+    except Exception:
+        pass
+    return None
+
+
+def _load_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+    paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/system/fonts/Roboto-Bold.ttf" if bold else "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/RobotoCondensed-Bold.ttf" if bold else "/system/fonts/RobotoCondensed-Regular.ttf",
+    ]
+    for p in paths:
+        try:
+            return ImageFont.truetype(p, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _build_rank_card(display_name: str, avatar_bytes, level: int, xp_in: int, need: int,
+                     rank: int, total: int, messages: int) -> io.BytesIO:
+    from PIL import Image, ImageDraw, ImageOps
+    W, H = 920, 280
+    im = Image.new("RGB", (W, H), (11, 18, 38))
+    draw = ImageDraw.Draw(im)
+    # diagonal dark blue gradient
+    for y in range(H):
+        t = y / max(1, H - 1)
+        r = int(11 + 12 * t)
+        g = int(22 + 34 * t)
+        b = int(52 + 115 * t)
+        draw.line([(0, y), (W, y)], fill=(r, g, b))
+    # subtle accent panel
+    draw.rounded_rectangle((22, 22, W - 22, H - 22), radius=28, fill=(13, 22, 44), outline=(47, 124, 246), width=2)
+    draw.rounded_rectangle((22, 22, 210, H - 22), radius=28, fill=(18, 32, 66))
+    # avatar
+    ax, ay, asz = 52, 64, 152
+    try:
+        avatar = Image.open(io.BytesIO(avatar_bytes or b"")).convert("RGBA")
+        avatar = ImageOps.fit(avatar, (asz, asz), centering=(0.5, 0.5))
+        mask = Image.new("L", (asz, asz), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, asz, asz), fill=255)
+        ring = Image.new("RGBA", (asz + 12, asz + 12), (0, 0, 0, 0))
+        ImageDraw.Draw(ring).ellipse((0, 0, asz + 11, asz + 11), fill=(47, 124, 246, 255))
+        im.paste(ring, (ax - 6, ay - 6), ring)
+        im.paste(avatar, (ax, ay), mask)
+    except Exception:
+        draw.ellipse((ax, ay, ax + asz, ay + asz), fill=(47, 124, 246))
+    font_bold = _load_font(44, bold=True)
+    font_name = _load_font(34, bold=True)
+    font_med = _load_font(22, bold=False)
+    font_small = _load_font(18, bold=False)
+    font_big = _load_font(38, bold=True)
+    # rank badge
+    draw.rounded_rectangle((W - 182, 44, W - 54, 112), radius=20, fill=(250, 204, 21))
+    draw.text((W - 160, 60), f"#{rank}", font=_load_font(30, bold=True), fill=(15, 23, 42))
+    draw.text((W - 160, 128), f"of {total}", font=font_small, fill=(148, 163, 184))
+    # texts
+    name = (display_name or "Member")[:24]
+    draw.text((240, 54), name, font=font_name, fill=(241, 245, 249))
+    draw.text((240, 104), f"LEVEL {level}", font=font_bold, fill=(96, 165, 250))
+    draw.text((W - 340, 104), f"XP  {xp_in} / {need}", font=font_med, fill=(203, 213, 225))
+    # progress bar
+    bx, by, bw, bh = 240, 174, W - 300, 26
+    draw.rounded_rectangle((bx, by, bx + bw, by + bh), radius=13, fill=(30, 41, 59))
+    pct = max(0.0, min(1.0, (xp_in / need) if need else 0.0))
+    fill_w = int(bw * pct)
+    if fill_w > 4:
+        draw.rounded_rectangle((bx, by, bx + fill_w, by + bh), radius=13, fill=(47, 124, 246))
+    draw.text((bx, by + 42), f"{int(pct * 100)}% to Level {level + 1}", font=font_small, fill=(148, 163, 184))
+    draw.text((W - 250, by + 42), f"{messages} messages", font=font_small, fill=(148, 163, 184))
+    out = io.BytesIO()
+    im.save(out, format="PNG", optimize=True)
+    out.seek(0)
+    return out
+
+
+def _level_leaderboard_pages(guild, per_page: int = 8):
+    root = _level_root()
+    rows = []
+    for uid, rec in root["users"].items():
+        xp = int(rec.get("xp", 0))
+        member = guild.get_member(int(uid)) if str(uid).isdigit() else None
+        if xp <= 0 and member is None:
+            continue
+        lvl, xp_in, need = _level_from_xp(xp)
+        rows.append({"member": member, "uid": str(uid), "xp": xp, "level": lvl, "xp_in": xp_in, "need": need})
+    rows.sort(key=lambda r: (-r["xp"], r["uid"]))
+    if not rows:
+        emb = discord.Embed(
+            title="🏆 XP Leaderboard",
+            description="Abhi tak koi XP collect nahi hua. Chat karo aur level up karo!",
+            color=0x2F7CF6,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        return [emb]
+    pages = []
+    total_pages = (len(rows) + per_page - 1) // per_page
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    for p in range(total_pages):
+        lines = []
+        for i, r in enumerate(rows[p * per_page:(p + 1) * per_page]):
+            idx = p * per_page + i
+            medal = medals.get(idx, f"`#{idx + 1}`")
+            who = r["member"].mention if r["member"] else f"`{r['uid']}`"
+            lines.append(
+                f"{medal} {who} — **Level {r['level']}**\n"
+                f"   `{r['xp']}` XP  •  `{r['xp_in']}/{r['need']}` next level"
+            )
+        emb = discord.Embed(
+            title="🏆 XP Leaderboard",
+            description="\n\n".join(lines)[:4000],
+            color=0xFACC15,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_footer(text=_clean_footer(guild, f"Page {p + 1}/{total_pages}"))
+        pages.append(emb)
+    return pages
+
+
+class LevelLeaderboardView(discord.ui.View):
+    def __init__(self, pages, guild):
+        super().__init__(timeout=240)
+        self.pages = pages
+        self.index = 0
+        prev_btn = discord.ui.Button(label="Previous", style=discord.ButtonStyle.secondary)
+        next_btn = discord.ui.Button(label="Next", style=discord.ButtonStyle.primary)
+        pe = _inv_partial(guild, "inv_prev")
+        ne = _inv_partial(guild, "inv_next")
+        if pe is not None:
+            prev_btn.emoji = pe
+        else:
+            prev_btn.emoji = "◀️"
+        if ne is not None:
+            next_btn.emoji = ne
+        else:
+            next_btn.emoji = "▶️"
+        prev_btn.callback = self._prev
+        next_btn.callback = self._next
+        self.prev_btn = prev_btn
+        self.next_btn = next_btn
+        self.add_item(prev_btn)
+        self.add_item(next_btn)
+        self._refresh()
+
+    def _refresh(self):
+        self.prev_btn.disabled = self.index <= 0
+        self.next_btn.disabled = self.index >= len(self.pages) - 1
+
+    async def _prev(self, interaction: discord.Interaction):
+        if self.index > 0:
+            self.index -= 1
+            self._refresh()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+    async def _next(self, interaction: discord.Interaction):
+        if self.index < len(self.pages) - 1:
+            self.index += 1
+            self._refresh()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+
+class LevelGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="level", description="XP Level system — leaderboard aur manage")
+
+    @app_commands.command(name="lb", description="XP leaderboard (Next / Previous buttons)")
+    async def lb(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        if interaction.guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        pages = _level_leaderboard_pages(interaction.guild)
+        view = LevelLeaderboardView(pages, interaction.guild) if len(pages) > 1 else None
+        await interaction.followup.send(embed=pages[0], view=view)
+
+    @app_commands.command(name="reset", description="Ek user ka XP reset karo (staff only)")
+    async def reset_cmd(self, interaction: discord.Interaction, user: discord.Member):
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
+            await interaction.followup.send("❌ Sirf staff XP reset kar sakta hai.", ephemeral=True)
+            return
+        root = _level_root()
+        root["users"].pop(str(user.id), None)
+        save_state(STATE)
+        emb = discord.Embed(description=f"✅ {user.mention} ka XP aur level reset kar diya gaya.", color=0x22C55E)
+        emb.set_footer(text=_clean_footer(interaction.guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# Giveaways
+# ---------------------------------------------------------------------------
+_gv_runtime_views: dict[str, "GiveawayEnterView"] = {}
+
+
+def _gv_root() -> dict:
+    return STATE.setdefault("giveaways", {})
+
+
+def _gv_embed(guild, gv: dict) -> discord.Embed:
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    ended = bool(gv.get("ended"))
+    entries = len(gv.get("entries") or [])
+    end_ts = int(gv.get("end_at") or 0)
+    if ended:
+        winners = gv.get("winners") or []
+        if winners:
+            winner_txt = " • ".join(f"<@{w}>" for w in winners)
+        else:
+            winner_txt = "Koi valid entry nahi hui."
+        emb = discord.Embed(
+            title=f"{E('al_party', '🎉')} GIVEAWAY ENDED",
+            description=(
+                f"**Prize:** {gv.get('prize')}\n"
+                f"**Winner(s):** {winner_txt}\n\n"
+                f"{E('al_trophy', '🏆')} Congratulations!"
+            ),
+            color=0x22C55E,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+    else:
+        role_txt = ""
+        if gv.get("required_role_id"):
+            role_txt = f"\n**Required Role:** <@&{gv['required_role_id']}>"
+        emb = discord.Embed(
+            title=f"{E('al_party', '🎉')} GIVEAWAY {E('al_party', '🎉')}",
+            description=(
+                f"{E('heart_rainbow', '💖')} **Prize:** {gv.get('prize')}\n\n"
+                f"Click the **Enter** button below to join!\n"
+                f"Winners: **{gv.get('winners', 1)}**{role_txt}"
+            ),
+            color=0xF59E0B,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+    emb.add_field(name="Hosted By", value=f"<@{gv.get('host_id')}>", inline=True)
+    emb.add_field(name="Entries", value=f"**{entries}**", inline=True)
+    if not ended:
+        emb.add_field(name="Ends", value=f"<t:{end_ts}:R> (<t:{end_ts}:f>)", inline=False)
+    emb.set_footer(text=_clean_footer(guild, f"Giveaway ID: {gv.get('id')}"))
+    return emb
+
+
+class GiveawayEnterView(discord.ui.View):
+    def __init__(self, gid: str, guild=None):
+        super().__init__(timeout=None)
+        self.gid = str(gid)
+        btn = discord.ui.Button(
+            label="Enter Giveaway",
+            style=discord.ButtonStyle.success,
+            custom_id=f"mcx_gv_enter:{self.gid}",
+        )
+        em = _inv_partial(guild, "al_party") or _inv_partial(guild, "heart_rainbow")
+        if em is not None:
+            btn.emoji = em
+        btn.callback = self._enter
+        self.btn = btn
+        self.add_item(btn)
+
+    async def _enter(self, interaction: discord.Interaction):
+        gv = _gv_root().get(self.gid)
+        if not gv:
+            await interaction.response.send_message("Ye giveaway ab exist nahi karta.", ephemeral=True)
+            return
+        if gv.get("ended"):
+            await interaction.response.send_message("Ye giveaway khatam ho chuka hai.", ephemeral=True)
+            return
+        uid = str(interaction.user.id)
+        entries = gv.setdefault("entries", [])
+        req = gv.get("required_role_id")
+        if req and isinstance(interaction.user, discord.Member):
+            if not any(str(r.id) == str(req) for r in interaction.user.roles):
+                await interaction.response.send_message(f"❌ Is giveaway me enter karne ke liye <@&{req}> role chahiye.", ephemeral=True)
+                return
+        if uid in entries:
+            entries.remove(uid)
+            msg = "❌ Aapko giveaway se remove kar diya gaya."
+        else:
+            entries.append(uid)
+            msg = "✅ Aap giveaway me enter ho gaye! Good luck 🍀"
+        save_state(STATE)
+        guild = interaction.guild
+        try:
+            await interaction.message.edit(embed=_gv_embed(guild, gv), view=self)
+        except Exception:
+            pass
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class GiveawayGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="giveaway", description="Giveaway system — start, end, reroll, list")
+
+    @app_commands.command(name="start", description="Naya giveaway start karo (staff only)")
+    @app_commands.describe(
+        channel="Kis channel me giveaway post karna hai",
+        prize="Giveaway prize",
+        duration="Duration jaise 10m, 2h, 1d",
+        winners="Kitne winners chahiye",
+        required_role="Optional required role",
+    )
+    async def start_cmd(self, interaction: discord.Interaction, channel: discord.TextChannel,
+                        prize: str, duration: str, winners: int = 1,
+                        required_role: discord.Role = None):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
+            await interaction.followup.send("❌ Sirf staff giveaway start kar sakta hai.", ephemeral=True)
+            return
+        seconds = _parse_duration(duration)
+        if not seconds or seconds < 10 or seconds > 30 * 86400:
+            await interaction.followup.send("❌ Duration format galat hai. Example: `10m`, `2h`, `1d` (10s se 30d tak).", ephemeral=True)
+            return
+        if winners < 1 or winners > 20:
+            await interaction.followup.send("❌ Winners 1 se 20 ke beech hone chahiye.", ephemeral=True)
+            return
+        prize = prize.strip()[:200]
+        if not prize:
+            await interaction.followup.send("❌ Prize likho.", ephemeral=True)
+            return
+        gid = str(int(time.time() * 1000))[-10:]
+        gv = {
+            "id": gid,
+            "guild_id": str(guild.id),
+            "channel_id": str(channel.id),
+            "message_id": None,
+            "prize": prize,
+            "winners": int(winners),
+            "host_id": str(interaction.user.id),
+            "end_at": time.time() + seconds,
+            "entries": [],
+            "ended": False,
+            "required_role_id": str(required_role.id) if required_role else None,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        view = GiveawayEnterView(gid, guild)
+        try:
+            msg = await channel.send(embed=_gv_embed(guild, gv), view=view)
+        except Exception as e:
+            await interaction.followup.send(f"❌ Giveaway post nahi hua: {e}", ephemeral=True)
+            return
+        gv["message_id"] = str(msg.id)
+        _gv_root()[gid] = gv
+        save_state(STATE)
+        _gv_runtime_views[gid] = view
+        try:
+            interaction.client.add_view(view)
+        except Exception:
+            pass
+        emb = discord.Embed(
+            description=f"✅ Giveaway start ho gaya {channel.mention} me — ID: `{gid}`",
+            color=0x22C55E,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="end", description="Giveaway abhi end karo (staff only)")
+    async def end_cmd(self, interaction: discord.Interaction, giveaway_id: str):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
+            await interaction.followup.send("❌ Sirf staff giveaway end kar sakta hai.", ephemeral=True)
+            return
+        gv = _gv_root().get(str(giveaway_id).strip())
+        if not gv:
+            await interaction.followup.send("❌ Giveaway ID nahi mili.", ephemeral=True)
+            return
+        if gv.get("ended"):
+            await interaction.followup.send("Ye giveaway pehle se ended hai.", ephemeral=True)
+            return
+        await _finish_giveaway(interaction.client, guild, gv)
+        emb = discord.Embed(description=f"✅ Giveaway `{giveaway_id}` end kar diya gaya.", color=0x22C55E)
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(emb=emb, ephemeral=True)
+
+    @app_commands.command(name="reroll", description="Giveaway winner reroll karo (staff only)")
+    async def reroll_cmd(self, interaction: discord.Interaction, giveaway_id: str):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
+            await interaction.followup.send("❌ Sirf staff reroll kar sakta hai.", ephemeral=True)
+            return
+        gv = _gv_root().get(str(giveaway_id).strip())
+        if not gv:
+            await interaction.followup.send("❌ Giveaway ID nahi mili.", ephemeral=True)
+            return
+        if not gv.get("ended"):
+            await interaction.followup.send("Pehle giveaway end karo, phir reroll karna.", ephemeral=True)
+            return
+        entries = [e for e in (gv.get("entries") or []) if e not in (gv.get("winners") or [])]
+        if not entries:
+            entries = list(gv.get("entries") or [])
+        if not entries:
+            await interaction.followup.send("❌ Koi entry nahi thi, reroll nahi ho sakta.", ephemeral=True)
+            return
+        pick = random.choice(entries)
+        gv["winners"] = [pick]
+        save_state(STATE)
+        ch = guild.get_channel(int(gv.get("channel_id") or 0))
+        if ch is not None:
+            try:
+                msg = await ch.fetch_message(int(gv.get("message_id") or 0))
+                await msg.edit(embed=_gv_embed(guild, gv))
+            except Exception:
+                pass
+            emb = discord.Embed(
+                title="🔄 Giveaway Reroll",
+                description=f"New winner: <@{pick}> — **{gv.get('prize')}**",
+                color=0x22C55E,
+            )
+            emb.set_footer(text=_clean_footer(guild, f"Giveaway ID: {gv.get('id')}"))
+            try:
+                await ch.send(content=f"<@{pick}>", embed=emb, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            except Exception:
+                pass
+        out = discord.Embed(description=f"🔄 New winner: <@{pick}>", color=0x22C55E)
+        out.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=out, ephemeral=True)
+
+    @app_commands.command(name="list", description="Active aur recent giveaways list karo")
+    async def list_cmd(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        items = list(_gv_root().values())
+        if not items:
+            await interaction.followup.send("Abhi koi giveaway nahi hai.", ephemeral=True)
+            return
+        lines = []
+        for gv in sorted(items, key=lambda g: int(g.get("created_at", "")[:0] or 0))[-15:]:
+            status = "Ended" if gv.get("ended") else f"Live — ends <t:{int(gv.get('end_at', 0))}:R>"
+            lines.append(f"`{gv.get('id')}` • **{gv.get('prize')}** • {status}")
+        emb = discord.Embed(
+            title="🎉 Giveaways",
+            description="\n".join(lines)[:4000],
+            color=0xF59E0B,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+
+async def _finish_giveaway(client, guild, gv: dict, announce: bool = True):
+    gv["ended"] = True
+    entries = list(gv.get("entries") or [])
+    winners_n = max(1, int(gv.get("winners", 1)))
+    winners = random.sample(entries, min(winners_n, len(entries))) if entries else []
+    gv["winners"] = winners
+    compare = gv.get("ended_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    gv["ended_at"] = compare
+    save_state(STATE)
+    ch = guild.get_channel(int(gv.get("channel_id") or 0))
+    if ch is None:
+        return
+    msg = None
+    try:
+        msg = await ch.fetch_message(int(gv.get("message_id") or 0))
+        await msg.edit(embed=_gv_embed(guild, gv), view=None)
+    except Exception:
+        pass
+    if announce:
+        emb = discord.Embed(
+            title="🎉 Giveaway Ended",
+            description=(
+                f"**Prize:** {gv.get('prize')}\n"
+                + ("**Winner(s):** " + " • ".join(f"<@{w}>" for w in winners) + "\nCongratulations! 🏆"
+                   if winners else "Koi valid entry nahi hui, is baar koi winner nahi hai.")
+            ),
+            color=0x22C55E,
+        )
+        emb.set_footer(text=_clean_footer(guild, f"Giveaway ID: {gv.get('id')}"))
+        try:
+            await ch.send(
+                content=(" ".join(f"<@{w}>" for w in winners)) if winners else None,
+                embed=emb,
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+        except Exception:
+            pass
+    _gv_runtime_views.pop(str(gv.get("id")), None)
+
+
+async def _giveaway_loop(client):
+    await client.wait_until_ready()
+    while not client.is_closed():
+        try:
+            guild = client.get_guild(GUILD_ID)
+            if guild:
+                now = time.time()
+                for gid, gv in list(_gv_root().items()):
+                    if gv.get("ended"):
+                        continue
+                    if float(gv.get("end_at", 0)) <= now:
+                        try:
+                            await _finish_giveaway(client, guild, gv)
+                        except Exception as e:
+                            print(f"[!] giveaway finish failed {gid}: {e}", flush=True)
+        except Exception as e:
+            print(f"[!] giveaway loop error: {e}", flush=True)
+        await asyncio.sleep(10)
+
+
+# ---------------------------------------------------------------------------
+# Ticket system
+# ---------------------------------------------------------------------------
+_TICKET_AI_LAST: dict[int, float] = {}
+
+
+def _ticket_root() -> dict:
+    return STATE.setdefault("tickets", {})
+
+
+def _ticket_config() -> dict:
+    cfg = STATE.setdefault("ticket_config", {})
+    cfg.setdefault("category_id", None)
+    cfg.setdefault("log_channel_id", None)
+    cfg.setdefault("panel_channel_id", None)
+    return cfg
+
+
+def _ticket_staff_roles(guild):
+    out = []
+    for r in guild.roles:
+        if r.is_default() or r.managed:
+            continue
+        if r.name.lower() in ("bots",):
+            continue
+        compact_r = ai_compact(r.name)
+        hint = any(h in compact_r for h in ("owner", "admin", "moderator", "mod", "helper", "staff", "manager"))
+        perms = r.permissions
+        strong = bool(
+            perms.administrator or perms.manage_guild or perms.manage_messages
+            or perms.moderate_members or perms.kick_members or perms.ban_members
+            or perms.manage_channels or perms.manage_roles
+        )
+        if hint or strong:
+            if r.position < guild.me.top_role.position or perms.administrator:
+                out.append(r)
+    return out[:20]
+
+
+def _ticket_panel_embed(guild) -> discord.Embed:
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    emb = discord.Embed(
+        title=f"{E('a_member', '🎫')} Support Tickets",
+        description=(
+            "Koi problem, report, ya help chahiye?\n"
+            "Neeche **Open Ticket** button dabao — ek private channel ban jayega jahan aap aur staff baat kar sakte hain.\n\n"
+            "**Rules:**\n"
+            "• Sirf apni asli problem likho\n"
+            "• Ticket me spam mat karo\n"
+            "• Bot pehle khud help karega, resolve na hone par owner ko ping + DM jayega"
+        ),
+        color=0x2F7CF6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    if guild and guild.icon:
+        emb.set_thumbnail(url=guild.icon.url)
+    emb.set_footer(text=_clean_footer(guild, "Support System"))
+    return emb
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self, guild=None):
+        super().__init__(timeout=None)
+        btn = discord.ui.Button(
+            label="Open Ticket",
+            style=discord.ButtonStyle.primary,
+            custom_id="mcx_ticket_open",
+        )
+        em = _inv_partial(guild, "a_link") or _inv_partial(guild, "a_member")
+        if em is not None:
+            btn.emoji = em
+        btn.callback = self._open
+        self.add_item(btn)
+
+    async def _open(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("Ye sirf server me chalega.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        member = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+        if member is None:
+            await interaction.followup.send("Member nahi mila.", ephemeral=True)
+            return
+        if member.bot:
+            await interaction.followup.send("Bots ticket open nahi kar sakte.", ephemeral=True)
+            return
+        tickets = _ticket_root()
+        for cid, t in tickets.items():
+            if str(t.get("user_id")) == str(member.id):
+                ch = guild.get_channel(int(cid))
+                if ch is not None:
+                    await interaction.followup.send(f"Aapka ticket pehle se open hai: {ch.mention}", ephemeral=True)
+                    return
+                tickets.pop(cid, None)
+        cfg = _ticket_config()
+        cat = guild.get_channel(int(cfg.get("category_id") or 0)) if cfg.get("category_id") else None
+        if not isinstance(cat, discord.CategoryChannel):
+            cat = None
+            for c in guild.categories:
+                if "ticket" in ai_compact(c.name) or "support" in ai_compact(c.name):
+                    cat = c
+                    break
+            if cat is None:
+                try:
+                    cat = await guild.create_category("🎫 ┃ TICKETS", reason="Ticket system")
+                except Exception as e:
+                    await interaction.followup.send(f"❌ Ticket category create nahi hui: {e}", ephemeral=True)
+                    return
+            cfg["category_id"] = str(cat.id)
+            save_state(STATE)
+        base = re.sub(r"[^a-z0-9-]", "", (member.name or "user").lower())[:20] or "user"
+        cname = f"ticket-{base}"
+        if discord.utils.get(guild.text_channels, name=cname):
+            cname = f"{cname}-{str(member.id)[-4:]}"
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False, send_messages=False, read_message_history=False),
+            member: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                attach_files=True, embed_links=True, add_reactions=True,
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                manage_channels=True, manage_messages=True, attach_files=True, embed_links=True,
+                add_reactions=True,
+            ),
+        }
+        for role in _ticket_staff_roles(guild):
+            overwrites[role] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                attach_files=True, embed_links=True, add_reactions=True,
+            )
+        for owner in _owner_members(guild):
+            overwrites[owner] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                attach_files=True, embed_links=True, add_reactions=True, manage_messages=True,
+            )
+        try:
+            ch = await guild.create_text_channel(
+                cname,
+                category=cat,
+                overwrites=overwrites,
+                topic=f"Support ticket for {member} ({member.id})",
+                reason=f"Ticket opened by {member}",
+            )
+        except Exception as e:
+            await interaction.followup.send(f"❌ Ticket channel create nahi hua: {e}", ephemeral=True)
+            return
+        tickets[str(ch.id)] = {
+            "channel_id": str(ch.id),
+            "guild_id": str(guild.id),
+            "user_id": str(member.id),
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "claimed_by": None,
+            "escalated": False,
+        }
+        save_state(STATE)
+        emb = discord.Embed(
+            title="🎫 Ticket Opened",
+            description=(
+                f"Hey {member.mention}, apni problem detail me likho.\n"
+                "McxBot Support pehle help karega. Agar resolve na ho, **Contact Owner** button dabao ya write karo — owner ko ping + DM chala jayega.\n\n"
+                "Staff controls: **Claim** • **Contact Owner** • **Close Ticket**"
+            ),
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_thumbnail(url=member.display_avatar.url)
+        emb.set_footer(text=_clean_footer(guild, f"Ticket ID: {ch.id}"))
+        try:
+            await ch.send(
+                content=member.mention,
+                embed=emb,
+                view=TicketControlView(guild),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+        except Exception:
+            pass
+        out = discord.Embed(
+            description=f"✅ Ticket ban gaya: {ch.mention}",
+            color=0x22C55E,
+        )
+        out.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=out, ephemeral=True)
+
+
+class TicketControlView(discord.ui.View):
+    def __init__(self, guild=None):
+        super().__init__(timeout=None)
+        claim = discord.ui.Button(label="Claim", style=discord.ButtonStyle.secondary, custom_id="mcx_ticket_claim")
+        esc = discord.ui.Button(label="Contact Owner", style=discord.ButtonStyle.primary, custom_id="mcx_ticket_escalate")
+        close = discord.ui.Button(label="Close Ticket", style=discord.ButtonStyle.danger, custom_id="mcx_ticket_close")
+        ce = _inv_partial(guild, "a_verified") or _inv_partial(guild, "a_member")
+        ee = _inv_partial(guild, "al_party") or _inv_partial(guild, "a_link")
+        de = _inv_partial(guild, "inv_left") or _inv_partial(guild, "al_deny")
+        if ce is not None:
+            claim.emoji = ce
+        if ee is not None:
+            esc.emoji = ee
+        if de is not None:
+            close.emoji = de
+        claim.callback = self._claim
+        esc.callback = self._escalate
+        close.callback = self._close
+        self.add_item(claim)
+        self.add_item(esc)
+        self.add_item(close)
+
+    def _ticket(self, interaction):
+        if interaction.guild is None or interaction.channel is None:
+            return None
+        return _ticket_root().get(str(interaction.channel.id))
+
+    async def _claim(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        ticket = self._ticket(interaction)
+        if not ticket:
+            await interaction.response.send_message("Ye ticket channel ab valid nahi hai.", ephemeral=True)
+            return
+        member = _staff_member(interaction)
+        if not _can_manage_mod(member, "manage_messages"):
+            await interaction.response.send_message("❌ Sirf staff ticket claim kar sakta hai.", ephemeral=True)
+            return
+        if ticket.get("claimed_by"):
+            await interaction.response.send_message(f"Ticket pehle se <@{ticket['claimed_by']}> ne claim kiya hai.", ephemeral=True)
+            return
+        ticket["claimed_by"] = str(member.id)
+        save_state(STATE)
+        emb = discord.Embed(
+            description=f"✅ {member.mention} ne ye ticket claim kar liya hai.",
+            color=0x22C55E,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.response.send_message(embed=emb)
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+
+    async def _escalate(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        ticket = self._ticket(interaction)
+        if not ticket:
+            await interaction.response.send_message("Ye ticket channel ab valid nahi hai.", ephemeral=True)
+            return
+        if ticket.get("escalated"):
+            await interaction.response.send_message("Owner ko pehle hi escalate kiya ja chuka hai.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _ticket_escalate(guild, interaction.channel, ticket, f"Manual escalation by {interaction.user}")
+        out = discord.Embed(description="✅ Owner ko ping + DM kar diya gaya.", color=0x22C55E)
+        out.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=out, ephemeral=True)
+
+    async def _close(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        ticket = self._ticket(interaction)
+        if not ticket:
+            await interaction.response.send_message("Ye ticket channel ab valid nahi hai.", ephemeral=True)
+            return
+        actor = interaction.user
+        is_staff = _can_manage_mod(_staff_member(interaction), "manage_messages")
+        if not is_staff and str(actor.id) != str(ticket.get("user_id")):
+            await interaction.response.send_message("❌ Sirf ticket opener ya staff ticket close kar sakta hai.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _ticket_close(guild, interaction.channel, ticket, actor)
+        out = discord.Embed(description="✅ Ticket close ho raha hai. Transcript save kar liya gaya.", color=0x22C55E)
+        out.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=out, ephemeral=True)
+
+
+class TicketGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="ticket", description="Support ticket system — setup, close, manage")
+
+    @app_commands.command(name="setup", description="Ticket panel post karo (staff only)")
+    @app_commands.describe(
+        channel="Kis channel me ticket panel post karna hai",
+        category="Optional tickets category",
+        log_channel="Optional transcript log channel",
+    )
+    async def setup_cmd(self, interaction: discord.Interaction, channel: discord.TextChannel,
+                        category: discord.CategoryChannel = None, log_channel: discord.TextChannel = None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        if not _has_perm(_staff_member(interaction), "manage_guild", "manage_channels"):
+            await interaction.followup.send("❌ Sirf admin/staff ticket setup kar sakta hai.", ephemeral=True)
+            return
+        cfg = _ticket_config()
+        if category is not None:
+            cfg["category_id"] = str(category.id)
+        if log_channel is not None:
+            cfg["log_channel_id"] = str(log_channel.id)
+        cfg["panel_channel_id"] = str(channel.id)
+        save_state(STATE)
+        view = TicketPanelView(guild)
+        try:
+            msg = await channel.send(embed=_ticket_panel_embed(guild), view=view)
+            cfg["panel_message_id"] = str(msg.id)
+            save_state(STATE)
+            interaction.client.add_view(view)
+        except Exception as e:
+            await interaction.followup.send(f"❌ Ticket panel post nahi hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(
+            title="✅ Ticket Panel Ready",
+            description=(
+                f"Panel post ho gaya: {channel.mention}\n"
+                f"Category: {category.mention if category else 'auto'}\n"
+                f"Log Channel: {log_channel.mention if log_channel else 'auto (mod-logs)'}"
+            ),
+            color=0x22C55E,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="close", description="Current ticket close karo")
+    async def close_cmd(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        ticket = _ticket_root().get(str(interaction.channel_id)) if interaction.channel_id else None
+        if guild is None or not ticket:
+            await interaction.response.send_message("Ye command sirf ticket channel me chalegi.", ephemeral=True)
+            return
+        is_staff = _can_manage_mod(_staff_member(interaction), "manage_messages")
+        if not is_staff and str(interaction.user.id) != str(ticket.get("user_id")):
+            await interaction.response.send_message("❌ Sirf ticket opener ya staff close kar sakta hai.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _ticket_close(guild, interaction.channel, ticket, interaction.user)
+        out = discord.Embed(description="✅ Ticket close ho raha hai.", color=0x22C55E)
+        out.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=out, ephemeral=True)
+
+    @app_commands.command(name="add", description="Ticket me kisi user ko add karo (staff only)")
+    async def add_cmd(self, interaction: discord.Interaction, user: discord.Member):
+        guild = interaction.guild
+        ticket = _ticket_root().get(str(interaction.channel_id)) if interaction.channel_id else None
+        if guild is None or not ticket:
+            await interaction.response.send_message("Ye command sirf ticket channel me chalegi.", ephemeral=True)
+            return
+        if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
+            await interaction.response.send_message("❌ Sirf staff user add kar sakta hai.", ephemeral=True)
+            return
+        try:
+            await interaction.channel.set_permissions(
+                user, view_channel=True, send_messages=True, read_message_history=True,
+                attach_files=True, reason=f"Added to ticket by {interaction.user}",
+            )
+            emb = discord.Embed(description=f"✅ {user.mention} ko ticket me add kar diya gaya.", color=0x22C55E)
+            emb.set_footer(text=_clean_footer(guild))
+            await interaction.response.send_message(embed=emb)
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Add nahi hua: {e}", ephemeral=True)
+
+
+async def _ticket_escalate(guild, channel, ticket: dict, reason: str, by: str = ""):
+    ticket["escalated"] = True
+    ticket["escalated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    ticket["escalated_reason"] = reason[:300]
+    save_state(STATE)
+    owners = _owner_members(guild)
+    opener = guild.get_member(int(ticket.get("user_id") or 0))
+    mentions = " ".join(o.mention for o in owners) or "Owner"
+    recent_txt = ""
+    try:
+        recent = [m async for m in channel.history(limit=8, oldest_first=True)]
+        lines = []
+        for m in recent:
+            txt = (m.content or "").strip()
+            if not txt:
+                continue
+            lines.append(f"**{m.author.display_name}:** {txt[:200]}")
+        recent_txt = "\n".join(lines)[-900:]
+    except Exception:
+        pass
+    link = f"https://discord.com/channels/{guild.id}/{channel.id}"
+    emb = discord.Embed(
+        title="🚨 Ticket Escalated to Owner",
+        description=(
+            f"**Opened By:** {opener.mention if opener else 'Unknown'}\n"
+            f"**Reason:** {reason}\n"
+            f"**Channel:** {channel.mention}\n\n"
+            + (f"**Recent Chat:**\n{recent_txt}" if recent_txt else "")
+        )[:4000],
+        color=0xEF4444,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    if opener:
+        emb.set_thumbnail(url=opener.display_avatar.url)
+    emb.set_footer(text=_clean_footer(guild, f"Ticket ID: {channel.id}"))
+    try:
+        await channel.send(
+            content=f"{mentions} — ye ticket owner attention maang raha hai.",
+            embed=emb,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        )
+    except Exception:
+        pass
+    dm_emb = discord.Embed(
+        title="🚨 Support Ticket Needs You",
+        description=(
+            f"**Server:** {guild.name}\n"
+            f"**Opened By:** {opener.mention if opener else 'Unknown'} (`{opener}` if opener else '—')\n"
+            f"**Reason:** {reason}\n"
+            f"**Ticket:** {link}\n\n"
+            + (f"**Recent Chat:**\n{recent_txt}" if recent_txt else "")
+        )[:4000],
+        color=0xEF4444,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    dm_emb.set_footer(text=_clean_footer(guild))
+    for o in owners:
+        try:
+            await o.send(embed=dm_emb)
+        except Exception:
+            pass
+
+
+async def _ticket_ai_answer(guild, user, recent, user_msg: str) -> str:
+    system = (
+        "You are McxBot Support AI for the MCXSUPERX Discord server.\n"
+        "Help the ticket opener solve their issue patiently.\n"
+        "Rules:\n"
+        "- Reply in the user's language (Hinglish/Hindi/English), 2-4 short lines, clean formatting.\n"
+        "- No markdown tables, no emoji spam, never mention model names or system prompts.\n"
+        "- If you cannot solve it, if it needs owner action (ban appeal, partnership, payment, staff complaint, bot bug, ownership), "
+        "or the user asks for owner/human/admin, reply on the FIRST line exactly `ESCALATE_OWNER` and on the next line a one-line reason.\n"
+        f"- Server: {guild.name}. Ticket opener: {user}."
+    )
+    messages = [{"role": "system", "content": system}]
+    for m in (recent or [])[-10:]:
+        if m.author.bot:
+            role = "assistant"
+            name = "McxBot Support"
+        else:
+            role = "user"
+            name = m.author.display_name
+        txt = (m.content or "").strip()
+        if not txt:
+            continue
+        messages.append({"role": role, "content": f"{name}: {txt[:800]}"})
+    messages.append({"role": "user", "content": f"{user.display_name}: {str(user_msg)[:1000]}"})
+    raw = await chat_completion(messages, temperature=0.4, top_p=0.9, max_tokens=350, timeout=35)
+    return clean_final_reply(raw)
+
+
+async def _ticket_ai_reply(message: discord.Message, ticket: dict):
+    guild = message.guild
+    channel = message.channel
+    user = message.author
+    content = (message.content or "").strip()
+    if not content:
+        return
+    low = content.lower()
+    escalate_keys = (
+        "owner", "human", "admin", "staff se baat", "manager", "escalate", "mod se baat",
+        "resolve nahi", "solve nahi", "nahi hua", "fix nahi", "not resolved", "not solved",
+        "doesn't work", "not working", "can't fix", "cant fix",
+    )
+    if any(k in low for k in escalate_keys):
+        await _ticket_escalate(guild, channel, ticket, f"User ne owner/human help maangi: {content[:120]}", by=str(user))
+        return
+    if not ai_configured():
+        await _ticket_escalate(guild, channel, ticket, "AI support configure nahi hai (NVIDIA_API_KEY missing).", by=str(user))
+        return
+    now = time.time()
+    if now - _TICKET_AI_LAST.get(channel.id, 0) < 2.0:
+        return
+    _TICKET_AI_LAST[channel.id] = now
+    try:
+        async with channel.typing():
+            recent = [m async for m in channel.history(limit=12, oldest_first=True)]
+            raw = await _ticket_ai_answer(guild, user, recent, content)
+        raw = (raw or "").strip()
+        if not raw:
+            raise AIError("empty AI reply")
+        if "ESCALATE_OWNER" in raw.upper():
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            reason = ""
+            rest_lines = []
+            for ln in lines:
+                if "ESCALATE_OWNER" in ln.upper():
+                    reason = ln.upper().replace("ESCALATE_OWNER", "").strip(" :—-")
+                else:
+                    rest_lines.append(ln)
+            if not reason and rest_lines:
+                reason = rest_lines[0][:200]
+            await _ticket_escalate(guild, channel, ticket, reason or "AI issue resolve nahi kar paya.", by=str(user))
+            return
+        emb = discord.Embed(
+            description=raw[:3500],
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="McxBot Support", icon_url=_ai_brand_icon())
+        emb.set_footer(text=_clean_footer(guild))
+        await message.reply(embed=emb, mention_author=False)
+    except Exception as e:
+        print(f"[!] Ticket AI reply failed: {e}", flush=True)
+        await _ticket_escalate(guild, channel, ticket, f"AI support unavailable ({str(e)[:120]}).", by=str(user))
+
+
+async def _ticket_transcript_text(channel) -> str:
+    lines = []
+    try:
+        async for m in channel.history(limit=500, oldest_first=True):
+            ts = m.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            content = (m.content or "").strip()
+            atts = " ".join(a.url for a in m.attachments)
+            lines.append(
+                f"[{ts}] {m.author} ({m.author.id}): {content}"
+                + (f" | attachments: {atts}" if atts else "")
+            )
+    except Exception as e:
+        lines.append(f"(Transcript fetch error: {e})")
+    return "\n".join(lines)[:190000]
+
+
+async def _ticket_close(guild, channel, ticket: dict, closed_by):
+    _ticket_root().pop(str(channel.id), None)
+    save_state(STATE)
+    transcript = await _ticket_transcript_text(channel)
+    opener = guild.get_member(int(ticket.get("user_id") or 0))
+    cfg = _ticket_config()
+    log_ch = guild.get_channel(int(cfg.get("log_channel_id") or 0)) if cfg.get("log_channel_id") else None
+    if log_ch is None:
+        log_ch = _find_channel(guild, ("ticket-log", "ticketlog", "mod-logs", "modlog"))
+    file = discord.File(io.BytesIO(transcript.encode("utf-8")), filename=f"ticket-{channel.id}.txt")
+    emb = discord.Embed(
+        title="🎫 Ticket Closed",
+        description=(
+            f"**Ticket Channel:** #{channel.name} (`{channel.id}`)\n"
+            f"**Opened By:** {opener.mention if opener else ('<@' + str(ticket.get('user_id')) + '>')}\n"
+            f"**Closed By:** {closed_by.mention if hasattr(closed_by, 'mention') else closed_by}\n"
+            f"**Escalated:** {'Yes' if ticket.get('escalated') else 'No'}"
+        ),
+        color=0x64748B,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_footer(text=_clean_footer(guild))
+    if log_ch is not None:
+        try:
+            await log_ch.send(embed=emb, file=file)
+        except Exception:
+            try:
+                await log_ch.send(embed=emb)
+            except Exception:
+                pass
+    if opener is not None:
+        try:
+            dm_file = discord.File(io.BytesIO(transcript.encode("utf-8")), filename=f"ticket-{channel.id}.txt")
+            await opener.send(embed=emb, file=dm_file)
+        except Exception:
+            pass
+    try:
+        closing = discord.Embed(
+            description=f"🔒 Ticket close kar diya gaya ({closed_by.mention if hasattr(closed_by, 'mention') else closed_by}). Channel 5 second me delete hoga.",
+            color=0xEF4444,
+        )
+        closing.set_footer(text=_clean_footer(guild))
+        await channel.send(embed=closing)
+    except Exception:
+        pass
+
+    async def _delete_later(ch):
+        await asyncio.sleep(5)
+        try:
+            await ch.delete(reason="Ticket closed")
+        except Exception:
+            pass
+    asyncio.create_task(_delete_later(channel))
+
+
+async def _handle_ticket_message(message: discord.Message, client):
+    ticket = _ticket_root().get(str(message.channel.id))
+    if not ticket:
+        return False
+    if message.author.bot:
+        return True
+    if str(message.author.id) == str(ticket.get("user_id")) and not ticket.get("escalated"):
+        try:
+            await _ticket_ai_reply(message, ticket)
+        except Exception as e:
+            print(f"[!] ticket message error: {e}", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Moderation extras + info commands
+# ---------------------------------------------------------------------------
+def _warnings_store() -> dict:
+    return STATE.setdefault("warnings", {})
+
+
+class ModGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="mod", description="Moderation tools — warn, timeout, purge, lock, info")
+
+    @app_commands.command(name="warn", description="User ko warn karo (staff only)")
+    async def warn_cmd(self, interaction: discord.Interaction, user: discord.Member, reason: str = "No reason provided"):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "moderate_members"):
+            await interaction.followup.send("❌ Sirf staff warn kar sakta hai.", ephemeral=True)
+            return
+        ok, msg = _can_act_on(interaction, user)
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            return
+        entry = {
+            "reason": reason[:400],
+            "by": str(interaction.user),
+            "by_id": str(interaction.user.id),
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        store = _warnings_store()
+        store.setdefault(str(user.id), []).append(entry)
+        save_state(STATE)
+        total = len(store[str(user.id)])
+        try:
+            await user.send(f"⚠️ **Warning in {guild.name}**\nReason: {reason}\nTotal warnings: {total}")
+        except Exception:
+            pass
+        emb = discord.Embed(
+            title="⚠️ Warning Issued",
+            description=f"{user.mention} ko warning di gayi.\n**Reason:** {reason}\n**Total Warnings:** `{total}`",
+            color=0xF59E0B,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await _modlog(guild, emb)
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="warnings", description="User ki warnings dekho")
+    async def warnings_cmd(self, interaction: discord.Interaction, user: discord.Member):
+        await interaction.response.defer()
+        guild = interaction.guild
+        items = _warnings_store().get(str(user.id), [])
+        if not items:
+            emb = discord.Embed(description=f"✅ {user.mention} ki koi warning nahi hai.", color=0x22C55E)
+        else:
+            lines = []
+            for i, w in enumerate(items[-15:], 1):
+                lines.append(f"`#{i}` **{w.get('reason', '—')}** — by {w.get('by', '—')} • {str(w.get('at', ''))[:10]}")
+            emb = discord.Embed(
+                title=f"⚠️ Warnings — {user.name}",
+                description="\n".join(lines)[:4000],
+                color=0xF59E0B,
+            )
+            emb.set_thumbnail(url=user.display_avatar.url)
+        emb.set_footer(text=_clean_footer(guild, f"Total: {len(items)}"))
+        await interaction.followup.send(embed=emb)
+
+    @app_commands.command(name="clearwarnings", description="User ki saari warnings clear karo (staff only)")
+    async def clearwarnings_cmd(self, interaction: discord.Interaction, user: discord.Member):
+        await interaction.response.defer(ephemeral=True)
+        if not _can_manage_mod(_staff_member(interaction), "moderate_members"):
+            await interaction.followup.send("❌ Sirf staff warnings clear kar sakta hai.", ephemeral=True)
+            return
+        store = _warnings_store()
+        count = len(store.pop(str(user.id), []))
+        save_state(STATE)
+        emb = discord.Embed(description=f"✅ {user.mention} ki `{count}` warning(s) clear kar di gayi.", color=0x22C55E)
+        emb.set_footer(text=_clean_footer(interaction.guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="timeout", description="User ko timeout do (staff only)")
+    @app_commands.describe(user="Target user", duration="Jaise 10m, 1h, 1d", reason="Reason")
+    async def timeout_cmd(self, interaction: discord.Interaction, user: discord.Member, duration: str, reason: str = "No reason provided"):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "moderate_members"):
+            await interaction.followup.send("❌ Sirf staff timeout de sakta hai.", ephemeral=True)
+            return
+        ok, msg = _can_act_on(interaction, user)
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            return
+        seconds = _parse_duration(duration)
+        if not seconds or seconds > 28 * 86400:
+            await interaction.followup.send("❌ Duration galat hai. Example: `10m`, `1h`, `1d` (max 28d).", ephemeral=True)
+            return
+        try:
+            await user.timeout(datetime.timedelta(seconds=seconds), reason=f"{interaction.user}: {reason}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Timeout fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(
+            title="⏱️ User Timed Out",
+            description=f"{user.mention} ko **{_fmt_duration(seconds)}** ke liye timeout diya gaya.\n**Reason:** {reason}",
+            color=0xF59E0B,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await _modlog(guild, emb)
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="kick", description="User ko kick karo (staff only)")
+    async def kick_cmd(self, interaction: discord.Interaction, user: discord.Member, reason: str = "No reason provided"):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "kick_members"):
+            await interaction.followup.send("❌ Sirf staff kick kar sakta hai.", ephemeral=True)
+            return
+        ok, msg = _can_act_on(interaction, user)
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            return
+        try:
+            await user.kick(reason=f"{interaction.user}: {reason}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Kick fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(
+            title="👢 User Kicked",
+            description=f"**{user}** ko kick kar diya gaya.\n**Reason:** {reason}",
+            color=0xF59E0B,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await _modlog(guild, emb)
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="ban", description="User ko ban karo (staff only)")
+    async def ban_cmd(self, interaction: discord.Interaction, user: discord.Member, reason: str = "No reason provided"):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "ban_members"):
+            await interaction.followup.send("❌ Sirf staff ban kar sakta hai.", ephemeral=True)
+            return
+        ok, msg = _can_act_on(interaction, user)
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            return
+        try:
+            await user.ban(reason=f"{interaction.user}: {reason}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Ban fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(
+            title="🔨 User Banned",
+            description=f"**{user}** ko ban kar diya gaya.\n**Reason:** {reason}",
+            color=0xEF4444,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await _modlog(guild, emb)
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="purge", description="Messages bulk delete karo (staff only)")
+    @app_commands.describe(count="Kitne messages delete karne hain (1-100)", user="Optional sirf is user ke messages")
+    async def purge_cmd(self, interaction: discord.Interaction, count: int, user: discord.Member = None):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or interaction.channel is None:
+            await interaction.followup.send("Ye command sirf server channel me chalegi.", ephemeral=True)
+            return
+        if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
+            await interaction.followup.send("❌ Sirf staff purge kar sakta hai.", ephemeral=True)
+            return
+        count = max(1, min(100, int(count)))
+        try:
+            check = (lambda m: m.author.id == user.id) if user else None
+            deleted = await interaction.channel.purge(limit=count, check=check, reason=f"Purge by {interaction.user}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Purge fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(
+            description=f"🧹 **{len(deleted)}** message(s) delete kar diye gaye" + (f" ({user.mention} ke)." if user else "."),
+            color=0x22C55E,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="slowmode", description="Channel slowmode set karo (staff only)")
+    async def slowmode_cmd(self, interaction: discord.Interaction, seconds: int, channel: discord.TextChannel = None):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "manage_channels"):
+            await interaction.followup.send("❌ Sirf staff slowmode set kar sakta hai.", ephemeral=True)
+            return
+        target = channel or interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            await interaction.followup.send("❌ Valid text channel do.", ephemeral=True)
+            return
+        seconds = max(0, min(21600, int(seconds)))
+        try:
+            await target.edit(slowmode_delay=seconds, reason=f"Slowmode by {interaction.user}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Slowmode fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(
+            description=f"✅ {target.mention} slowmode: **{('OFF' if seconds == 0 else _fmt_duration(seconds))}**",
+            color=0x22C55E,
+        )
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="lock", description="Channel lock karo — @everyone send nahi kar payega (staff only)")
+    async def lock_cmd(self, interaction: discord.Interaction, channel: discord.TextChannel = None):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "manage_channels"):
+            await interaction.followup.send("❌ Sirf staff lock kar sakta hai.", ephemeral=True)
+            return
+        target = channel or interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            await interaction.followup.send("❌ Valid text channel do.", ephemeral=True)
+            return
+        try:
+            await target.set_permissions(guild.default_role, send_messages=False, reason=f"Locked by {interaction.user}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Lock fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(description=f"🔒 {target.mention} lock kar diya gaya.", color=0xEF4444)
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="unlock", description="Channel unlock karo (staff only)")
+    async def unlock_cmd(self, interaction: discord.Interaction, channel: discord.TextChannel = None):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "manage_channels"):
+            await interaction.followup.send("❌ Sirf staff unlock kar sakta hai.", ephemeral=True)
+            return
+        target = channel or interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            await interaction.followup.send("❌ Valid text channel do.", ephemeral=True)
+            return
+        try:
+            await target.set_permissions(guild.default_role, send_messages=None, reason=f"Unlocked by {interaction.user}")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Unlock fail hua: {e}", ephemeral=True)
+            return
+        emb = discord.Embed(description=f"🔓 {target.mention} unlock kar diya gaya.", color=0x22C55E)
+        emb.set_footer(text=_clean_footer(guild))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+
+def _userinfo_embed(guild, member) -> discord.Embed:
+    uid = str(member.id)
+    lvl_data = _level_user_stats(uid)
+    lvl, xp_in, need = _level_from_xp(lvl_data["xp"])
+    rank, total = _level_rank(guild, uid)
+    inv = _inv_user_stats(uid)
+    warns = len(_warnings_store().get(uid, []))
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    roles = [r.mention for r in reversed(getattr(member, "roles", [])[1:])][:15]
+    created = member.created_at.strftime("%d %b %Y") if getattr(member, "created_at", None) else "—"
+    joined = member.joined_at.strftime("%d %b %Y") if getattr(member, "joined_at", None) else "—"
+    emb = discord.Embed(
+        title=f"{E('a_member', '👤')} User Info — {member.name}",
+        color=getattr(getattr(member, "top_role", None), "color", None) and member.top_role.color.value or 0x2F7CF6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_thumbnail(url=member.display_avatar.url)
+    emb.add_field(name="User", value=f"{member.mention}\n`{member.name}` • `{member.id}`", inline=False)
+    emb.add_field(name="Account Created", value=created, inline=True)
+    emb.add_field(name="Joined Server", value=joined, inline=True)
+    emb.add_field(name="Warnings", value=f"⚠️ `{warns}`", inline=True)
+    emb.add_field(name=f"{E('inv_active', '🔥')} Level", value=f"Level **{lvl}** • Rank **#{rank}**/{total}\n`{lvl_data['xp']}` XP total", inline=True)
+    emb.add_field(name=f"{E('inv_total', '📨')} Invites", value=f"Total `{inv['total']}` • Real `{inv['real']}`\nFake `{inv['fake']}` • Left `{inv['left']}`", inline=True)
+    emb.add_field(name="Top Role", value=getattr(getattr(member, "top_role", None), "mention", "—"), inline=True)
+    emb.add_field(name=f"Roles ({len(getattr(member, 'roles', [])) - 1})", value=" ".join(roles)[:1000] if roles else "—", inline=False)
+    emb.set_footer(text=_clean_footer(guild))
+    return emb
+
+
+def _serverinfo_embed(guild) -> discord.Embed:
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    owner = guild.owner.mention if guild.owner else f"`{guild.owner_id}`"
+    created = guild.created_at.strftime("%d %b %Y") if guild.created_at else "—"
+    text_ch = len(guild.text_channels)
+    voice_ch = len(guild.voice_channels)
+    cats = len(guild.categories)
+    emb = discord.Embed(
+        title=f"{E('a_verified', '✅')} {guild.name} — Server Info",
+        description=(guild.description or "")[:300] or None,
+        color=0x2F7CF6,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    if guild.icon:
+        emb.set_thumbnail(url=guild.icon.url)
+    emb.add_field(name="Owner", value=owner, inline=True)
+    emb.add_field(name="Created", value=created, inline=True)
+    emb.add_field(name="Region", value=f"`{getattr(guild, 'region', '—')}`", inline=True)
+    emb.add_field(name="Members", value=f"`{guild.member_count or 0}`", inline=True)
+    emb.add_field(name="Boosts", value=f"`{guild.premium_subscription_count}` (Level {guild.premium_tier})", inline=True)
+    emb.add_field(name="Channels", value=f"Text `{text_ch}` • Voice `{voice_ch}` • Categories `{cats}`", inline=True)
+    emb.add_field(name="Roles", value=f"`{len(guild.roles)}`", inline=True)
+    emb.add_field(name="Emojis", value=f"`{len(guild.emojis)}`", inline=True)
+    emb.add_field(name="Verification", value=f"`{guild.verification_level}`", inline=True)
+    emb.set_footer(text=_clean_footer(guild))
+    return emb
+
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -1931,6 +3835,80 @@ def create_bot(privileged: bool):
     tree.add_command(AutoModGroup())
     tree.add_command(RolesGroup())
     tree.add_command(InviteGroup())
+    tree.add_command(MinecraftGroup())
+    tree.add_command(ModGroup())
+    tree.add_command(GiveawayGroup())
+    tree.add_command(LevelGroup())
+    tree.add_command(TicketGroup())
+
+    @tree.command(name="rank", description="Apna ya kisi user ka XP rank card dekho")
+    @app_commands.describe(user="Kis user ka rank dekhna hai (optional)")
+    async def rank_command(interaction: discord.Interaction, user: discord.Member = None):
+        await interaction.response.defer()
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        member = user or (interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id))
+        if member is None:
+            await interaction.followup.send("User nahi mila.", ephemeral=True)
+            return
+        uid = str(member.id)
+        stats = _level_user_stats(uid)
+        lvl, xp_in, need = _level_from_xp(stats["xp"])
+        rank, total = _level_rank(guild, uid)
+        avatar_bytes = await _fetch_avatar_bytes(member.display_avatar.url)
+        try:
+            card = await asyncio.to_thread(
+                _build_rank_card, member.display_name, avatar_bytes, lvl, xp_in, need,
+                rank, total, stats["messages"],
+            )
+            file = discord.File(card, filename="rank.png")
+            emb = discord.Embed(
+                description=(
+                    f"{_inv_emoji(guild, 'inv_active', '🔥')} **{member.mention}** — Level **{lvl}** • Rank **#{rank}**/{total}\n"
+                    f"`{stats['xp']}` total XP • `{xp_in}/{need}` next level"
+                ),
+                color=0x2F7CF6,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="XP Rank Card", icon_url=member.display_avatar.url)
+            emb.set_image(url="attachment://rank.png")
+            emb.set_footer(text=_clean_footer(guild, "XP System"))
+            await interaction.followup.send(embed=emb, file=file)
+        except Exception as e:
+            print(f"[!] rank card failed: {e}", flush=True)
+            emb = discord.Embed(
+                title="XP Rank",
+                description=f"{member.mention} — Level **{lvl}** • Rank **#{rank}**/{total}\n`{stats['xp']}` XP total",
+                color=0x2F7CF6,
+            )
+            emb.set_thumbnail(url=member.display_avatar.url)
+            emb.set_footer(text=_clean_footer(guild, "XP System"))
+            await interaction.followup.send(embed=emb)
+
+    @tree.command(name="userinfo", description="User ki full info dekho — roles, invites, level, warnings")
+    @app_commands.describe(user="Kis user ki info dekhni hai (optional)")
+    async def userinfo_command(interaction: discord.Interaction, user: discord.Member = None):
+        await interaction.response.defer()
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        member = user or (interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id))
+        if member is None:
+            await interaction.followup.send("User nahi mila.", ephemeral=True)
+            return
+        await interaction.followup.send(embed=_userinfo_embed(guild, member))
+
+    @tree.command(name="serverinfo", description="Server ki full info dekho")
+    async def serverinfo_command(interaction: discord.Interaction):
+        await interaction.response.defer()
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            return
+        await interaction.followup.send(embed=_serverinfo_embed(guild))
 
     @tree.command(name="ai", description="Ask McxBot AI (staff = agentic actions). Attach image/GIF for vision analysis.")
     async def ai_command(interaction: discord.Interaction, prompt: str, private: bool = False,
@@ -2036,6 +4014,26 @@ def create_bot(privileged: bool):
             print(f"[+] Logged in as {client.user} | synced {len(synced)} top-level command(s)", flush=True)
         except Exception as e:
             print(f"[!] Command sync failed: {e}", flush=True)
+        g0 = client.get_guild(GUILD_ID)
+        for make_view in (
+            lambda: TicketPanelView(g0),
+            lambda: TicketControlView(g0),
+        ):
+            try:
+                client.add_view(make_view())
+            except Exception as e:
+                print(f"[!] persistent view register failed: {e}", flush=True)
+        try:
+            for gid, gv in _gv_root().items():
+                if not gv.get("ended"):
+                    try:
+                        view = GiveawayEnterView(gid, g0)
+                        _gv_runtime_views[gid] = view
+                        client.add_view(view)
+                    except Exception as e:
+                        print(f"[!] giveaway view register failed {gid}: {e}", flush=True)
+        except Exception as e:
+            print(f"[!] persistent views register failed: {e}", flush=True)
         try:
             await client.change_presence(
                 activity=discord.Activity(
@@ -2052,6 +4050,7 @@ def create_bot(privileged: bool):
     async def _startup_sync(client):
         asyncio.create_task(_ai_chat_scanner(client))
         asyncio.create_task(_yt_video_notifier(client))
+        asyncio.create_task(_giveaway_loop(client))
         async def _inv_init():
             await client.wait_until_ready()
             await asyncio.sleep(4)
@@ -2110,6 +4109,8 @@ def create_bot(privileged: bool):
                 return
             if message.guild.id != GUILD_ID:
                 return
+            if await _handle_ticket_message(message, client):
+                return
             if _asks_about_mcx(message, message.guild):
                 await _handle_mcx_identity_question(message)
                 return
@@ -2132,6 +4133,11 @@ def create_bot(privileged: bool):
             m = ABUSE_PATTERN.search(content) or ABUSE_PATTERN.search(norm)
             if m:
                 await _apply_violation(message, f"Abusive language (`{m.group(0)}`)")
+                return
+            try:
+                await _handle_level_message(message)
+            except Exception as e:
+                print(f"[!] level handler error: {e}", flush=True)
 
         @client.event
         async def on_member_join(member: discord.Member):
