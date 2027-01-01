@@ -2565,18 +2565,18 @@ async def _send_level_up(channel, member, level, xp_in, need):
     E = lambda n, d: _inv_emoji(guild, n, d)
     milestone = level > 0 and level % 5 == 0
     if milestone:
-        title = f"{E('al_party', '🎉')} MEGA LEVEL UP {E('heart_rainbow', '💖')} {E('al_party', '🎉')}"
+        title = f"{E('al_party', '🎉')} 𝐌𝐄𝐆𝐀 𝐋𝐄𝐕𝐄𝐋 𝐔𝐏 {E('heart_rainbow', '💖')} {E('al_party', '🎉')}"
         desc = (
-            f"{member.mention} ne **Level {level}** cross kar liya! {E('steve_dance', '🕺')}\n"
-            f"**Bohot tagda bhai!** Aise hi positive rehna {E('a_verified', '✅')}\n\n"
-            f"**{xp_in}/{need} XP** next level ke liye."
+            f"{member.mention} just reached **Level {level}**! {E('steve_dance', '🕺')}\n"
+            f"**What a milestone!** Keep the momentum going {E('a_verified', '✅')}\n\n"
+            f"**{xp_in}/{need} XP** to the next level."
         )
         color = 0xF59E0B
     else:
-        title = f"{E('a_arrived', '✨')} LEVEL UP!"
+        title = f"{E('a_arrived', '✨')} 𝐋𝐄𝐕𝐄𝐋 𝐔𝐏"
         desc = (
-            f"{member.mention} ab **Level {level}** pe hai {E('a_verified', '✅')}\n"
-            f"**{xp_in}/{need} XP** next level ke liye."
+            f"{member.mention} reached **Level {level}** {E('a_verified', '✅')}\n"
+            f"**{xp_in}/{need} XP** to the next level."
         )
         color = 0x2F7CF6
     emb = discord.Embed(
@@ -2733,8 +2733,8 @@ def _level_leaderboard_pages(guild, per_page: int = 8):
     rows.sort(key=lambda r: (-r["xp"], r["uid"]))
     if not rows:
         emb = discord.Embed(
-            title="🏆 XP Leaderboard",
-            description="Abhi tak koi XP collect nahi hua. Chat karo aur level up karo!",
+            title="🏆 𝐗𝐏 𝐋𝐄𝐀𝐃𝐄𝐑𝐁𝐎𝐀𝐑𝐃",
+            description="No XP has been earned yet. Chat in the server to start leveling up!",
             color=0x2F7CF6,
         )
         emb.set_footer(text=_clean_footer(guild))
@@ -2753,7 +2753,7 @@ def _level_leaderboard_pages(guild, per_page: int = 8):
                 f"   `{r['xp']}` XP  •  `{r['xp_in']}/{r['need']}` next level"
             )
         emb = discord.Embed(
-            title="🏆 XP Leaderboard",
+            title="🏆 𝐗𝐏 𝐋𝐄𝐀𝐃𝐄𝐑𝐁𝐎𝐀𝐑𝐃",
             description="\n\n".join(lines)[:4000],
             color=0xFACC15,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
@@ -2905,31 +2905,31 @@ def _xplb_embed(guild, caller, rows: list | None = None) -> discord.Embed:
 
 class LevelGroup(app_commands.Group):
     def __init__(self):
-        super().__init__(name="level", description="XP Level system — leaderboard aur manage")
+        super().__init__(name="level", description="XP level system — leaderboard and management")
 
-    @app_commands.command(name="lb", description="XP leaderboard (Next / Previous buttons)")
+    @app_commands.command(name="lb", description="XP leaderboard with Next / Previous buttons")
     async def lb(self, interaction: discord.Interaction):
         await interaction.response.defer()
         if interaction.guild is None:
-            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            await interaction.followup.send("This command can only be used inside a server.", ephemeral=True)
             return
         pages = _level_leaderboard_pages(interaction.guild)
         view = LevelLeaderboardView(pages, interaction.guild) if len(pages) > 1 else None
         await interaction.followup.send(embed=pages[0], view=view)
 
-    @app_commands.command(name="reset", description="Ek user ka XP reset karo (staff only)")
+    @app_commands.command(name="reset", description="Reset a member's XP and level (staff only)")
     async def reset_cmd(self, interaction: discord.Interaction, user: discord.Member):
         await interaction.response.defer(ephemeral=True)
         if interaction.guild is None:
-            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            await interaction.followup.send("This command can only be used inside a server.", ephemeral=True)
             return
         if not _can_manage_mod(_staff_member(interaction), "manage_messages"):
-            await interaction.followup.send("❌ Sirf staff XP reset kar sakta hai.", ephemeral=True)
+            await interaction.followup.send("❌ Only staff can reset XP.", ephemeral=True)
             return
         root = _level_root()
         root["users"].pop(str(user.id), None)
         save_state(STATE)
-        emb = discord.Embed(description=f"✅ {user.mention} ka XP aur level reset kar diya gaya.", color=0x22C55E)
+        emb = discord.Embed(description=f"✅ {user.mention}'s XP and level have been reset.", color=0x22C55E)
         emb.set_footer(text=_clean_footer(interaction.guild))
         await interaction.followup.send(embed=emb, ephemeral=True)
 
@@ -5471,8 +5471,8 @@ def create_bot(privileged: bool):
             print(f"[!] xplb failed: {e}", flush=True)
             await interaction.followup.send(f"Could not load the XP leaderboard: {e}", ephemeral=True)
 
-    @tree.command(name="rank", description="Apna ya kisi user ka XP rank card dekho")
-    @app_commands.describe(user="Kis user ka rank dekhna hai (optional)")
+    @tree.command(name="rank", description="View a member's XP rank card")
+    @app_commands.describe(user="Member whose rank to view (optional)")
     async def rank_command(interaction: discord.Interaction, user: discord.Member = None):
         await interaction.response.defer()
         guild = interaction.guild
@@ -5481,7 +5481,7 @@ def create_bot(privileged: bool):
             return
         member = user or (interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id))
         if member is None:
-            await interaction.followup.send("User nahi mila.", ephemeral=True)
+            await interaction.followup.send("Could not find this member.", ephemeral=True)
             return
         uid = str(member.id)
         stats = _level_user_stats(uid)
@@ -5497,20 +5497,20 @@ def create_bot(privileged: bool):
             emb = discord.Embed(
                 description=(
                     f"{_inv_emoji(guild, 'inv_active', '🔥')} **{member.mention}** — Level **{lvl}** • Rank **#{rank}**/{total}\n"
-                    f"`{stats['xp']}` total XP • `{xp_in}/{need}` next level"
+                    f"`{stats['xp']:,}` total XP • `{xp_in:,}/{need:,}` next level"
                 ),
                 color=0x2F7CF6,
                 timestamp=datetime.datetime.now(datetime.timezone.utc),
             )
-            emb.set_author(name="XP Rank Card", icon_url=member.display_avatar.url)
+            emb.set_author(name="MCXSUPERX • XP Rank Card", icon_url=member.display_avatar.url)
             emb.set_image(url="attachment://rank.png")
             emb.set_footer(text=_clean_footer(guild, "XP System"))
             await interaction.followup.send(embed=emb, file=file)
         except Exception as e:
             print(f"[!] rank card failed: {e}", flush=True)
             emb = discord.Embed(
-                title="XP Rank",
-                description=f"{member.mention} — Level **{lvl}** • Rank **#{rank}**/{total}\n`{stats['xp']}` XP total",
+                title="𝐗𝐏 𝐑𝐀𝐍𝐊",
+                description=f"{member.mention} — Level **{lvl}** • Rank **#{rank}**/{total}\n`{stats['xp']:,}` total XP",
                 color=0x2F7CF6,
             )
             emb.set_thumbnail(url=member.display_avatar.url)
