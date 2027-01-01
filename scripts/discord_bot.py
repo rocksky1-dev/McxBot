@@ -5373,6 +5373,264 @@ class SlowmodeGroup(app_commands.Group):
         await interaction.followup.send(embed=emb, ephemeral=True)
 
 
+# ----- Games Hub (/games) -----
+def _games_hub_embed(guild) -> discord.Embed:
+    E = lambda n, d: _inv_emoji(guild, n, d)
+    emb = discord.Embed(
+        title=f"{E('mc_guess', '🎮')} 𝐌𝐂𝐗𝐒𝐔𝐏𝐄𝐑𝐗 𝐌𝐈𝐍𝐈 𝐆𝐀𝐌𝐄𝐒",
+        description=(
+            "> Pick a game from the buttons below and start playing.\n\n"
+            f"{E('mc_guess', '⛏️')} **MC Guess** — AI-generated Minecraft riddle. First correct guess wins.\n"
+            f"{E('a_verified', '✅')} **True or False** — 5 rapid-fire Minecraft facts. `+6 XP` per correct.\n"
+            f"{E('al_sparkles', '⚡')} **Reaction Race** — Wait for **GO!** then react fastest.\n"
+            f"{E('ttt_x', '❌')} **Tic-Tac-Toe** — Challenge a member or the AI. Winner gets `+30 XP`.\n\n"
+            f"{E('inv_active', '🔥')} **Games are open to everyone** — play as often as you like!"
+        ),
+        color=0x6366F1,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    emb.set_author(name="MCXSUPERX • Mini Games Hub", icon_url=_ai_brand_icon())
+    emb.add_field(name="Games", value="`4 available`", inline=True)
+    emb.add_field(name="Rewards", value="`XP on every win`", inline=True)
+    emb.add_field(name="Cooldown", value="`None`", inline=True)
+    emb.set_footer(text=_clean_footer(guild, "Choose a game below"))
+    return emb
+
+
+class TicTacToeOpponentSelect(discord.ui.UserSelect):
+    def __init__(self, guild, host):
+        super().__init__(placeholder="Choose an opponent...", min_values=1, max_values=1)
+        self.guild = guild
+        self.host = host
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.host.id:
+            await interaction.response.send_message("Only the host can choose an opponent.", ephemeral=True)
+            return
+        opponent = self.values[0]
+        if opponent.id == self.host.id:
+            await interaction.response.send_message("You cannot challenge yourself — pick another member.", ephemeral=True)
+            return
+        view = TicTacToeView(self.guild, interaction.channel, self.host, opponent)
+        if getattr(opponent, "bot", False):
+            challenge_txt = (
+                f"{self.host.mention} challenged **{opponent.display_name}** to Tic-Tac-Toe "
+                f"{view.x_str} vs {view.o_str} — AI opponent"
+            )
+        else:
+            challenge_txt = (
+                f"{opponent.mention} — {self.host.mention} challenged you to Tic-Tac-Toe "
+                f"{view.x_str} vs {view.o_str}"
+            )
+        await interaction.response.defer(ephemeral=True)
+        try:
+            msg = await interaction.channel.send(
+                content=challenge_txt,
+                embed=view._embed(),
+                view=view,
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+            view.message = msg
+            await interaction.followup.send("✅ Tic-Tac-Toe match started below!", ephemeral=True)
+        except Exception as e:
+            print(f"[!] tictactoe chooser start failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start the match: {e}", ephemeral=True)
+
+
+class TicTacToeChooserView(discord.ui.View):
+    def __init__(self, guild, host):
+        super().__init__(timeout=120)
+        self.guild = guild
+        self.host = host
+        self.add_item(TicTacToeOpponentSelect(guild, host))
+        ai_btn = discord.ui.Button(label="Play vs AI", style=discord.ButtonStyle.success)
+        em = _inv_partial(guild, "mc_guess") or _inv_partial(guild, "ttt_o")
+        if em is not None:
+            ai_btn.emoji = em
+        ai_btn.callback = self._play_ai
+        self.add_item(ai_btn)
+
+    async def _play_ai(self, interaction: discord.Interaction):
+        if interaction.user.id != self.host.id:
+            await interaction.response.send_message("Only the host can start this match.", ephemeral=True)
+            return
+        bot_member = self.guild.me
+        if bot_member is None:
+            await interaction.response.send_message("Could not find the bot member.", ephemeral=True)
+            return
+        view = TicTacToeView(self.guild, interaction.channel, self.host, bot_member)
+        challenge_txt = (
+            f"{self.host.mention} challenged **{bot_member.display_name}** to Tic-Tac-Toe "
+            f"{view.x_str} vs {view.o_str} — AI opponent"
+        )
+        await interaction.response.defer(ephemeral=True)
+        try:
+            msg = await interaction.channel.send(
+                content=challenge_txt,
+                embed=view._embed(),
+                view=view,
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+            view.message = msg
+            await interaction.followup.send("✅ Tic-Tac-Toe match started below!", ephemeral=True)
+        except Exception as e:
+            print(f"[!] tictactoe AI start failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start the match: {e}", ephemeral=True)
+
+
+class GamesHubView(discord.ui.View):
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+        self.message = None
+        self._add_buttons()
+
+    def _btn(self, label, style, emoji_name, fallback_emoji, callback):
+        btn = discord.ui.Button(label=label, style=style)
+        em = _inv_partial(self.guild, emoji_name)
+        if em is not None:
+            btn.emoji = em
+        else:
+            btn.emoji = fallback_emoji
+        btn.callback = callback
+        return btn
+
+    def _add_buttons(self):
+        self.add_item(self._btn("MC Guess", discord.ButtonStyle.primary, "mc_guess", "⛏️", self._mcguess))
+        self.add_item(self._btn("True or False", discord.ButtonStyle.primary, "a_verified", "✅", self._truefalse))
+        self.add_item(self._btn("Reaction Race", discord.ButtonStyle.primary, "al_sparkles", "⚡", self._reaction))
+        self.add_item(self._btn("Tic-Tac-Toe", discord.ButtonStyle.primary, "ttt_x", "❌", self._tictactoe))
+        self.add_item(self._btn("My XP", discord.ButtonStyle.secondary, "inv_active", "🔥", self._my_xp))
+        self.add_item(self._btn("XP Leaderboard", discord.ButtonStyle.secondary, "inv_top", "🏆", self._xplb))
+
+    async def _mcguess(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            answer, hint_desc, category, hint_emoji, wrong = await _ai_mcguess_question()
+            options = [answer] + list(wrong)
+            random.shuffle(options)
+            view = MCGuessView(self.guild, answer, options, hint_emoji, hint_desc, category, time.time(), interaction.channel)
+            msg = await interaction.followup.send(embed=view._question_embed(), view=view, wait=True)
+            view.message = msg
+        except Exception as e:
+            print(f"[!] hub mcguess failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start MC Guess: {e}", ephemeral=True)
+
+    async def _truefalse(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            user = interaction.user if isinstance(interaction.user, discord.Member) else self.guild.get_member(interaction.user.id)
+            if user is None:
+                await interaction.followup.send("Could not find your member profile.", ephemeral=True)
+                return
+            questions = random.sample(MC_TRUE_FALSE, k=min(5, len(MC_TRUE_FALSE)))
+            view = MCTrueFalseView(self.guild, interaction.channel, user, questions)
+            msg = await interaction.followup.send(embed=view._question_embed(), view=view, wait=True)
+            view.message = msg
+        except Exception as e:
+            print(f"[!] hub truefalse failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start True or False: {e}", ephemeral=True)
+
+    async def _reaction(self, interaction: discord.Interaction):
+        try:
+            view = ReactionRaceView(self.guild, interaction.channel, interaction.user)
+            await interaction.response.send_message(embed=view._base_embed("wait"), view=view)
+            view.message = await interaction.original_response()
+            view.start_task = asyncio.create_task(view.begin())
+        except Exception as e:
+            print(f"[!] hub reactionrace failed: {e}", flush=True)
+            if interaction.response.is_done():
+                await interaction.followup.send(f"Could not start Reaction Race: {e}", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"Could not start Reaction Race: {e}", ephemeral=True)
+
+    async def _tictactoe(self, interaction: discord.Interaction):
+        host = interaction.user if isinstance(interaction.user, discord.Member) else self.guild.get_member(interaction.user.id)
+        if host is None:
+            await interaction.response.send_message("Could not find your member profile.", ephemeral=True)
+            return
+        emb = discord.Embed(
+            title="❌ 𝐓𝐈𝐂 𝐓𝐀𝐂 𝐓𝐎𝐄 ⭕",
+            description="Choose an **opponent** from the dropdown below, or play against the **AI**.",
+            color=0x8B5CF6,
+        )
+        emb.set_footer(text=_clean_footer(self.guild, "Tic-Tac-Toe • Choose opponent"))
+        await interaction.response.send_message(
+            embed=emb, view=TicTacToeChooserView(self.guild, host), ephemeral=True
+        )
+
+    async def _my_xp(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            member = interaction.user if isinstance(interaction.user, discord.Member) else self.guild.get_member(interaction.user.id)
+            if member is None:
+                await interaction.followup.send("Could not find your member profile.", ephemeral=True)
+                return
+            uid = str(member.id)
+            stats = _level_user_stats(uid)
+            lvl, xp_in, need = _level_from_xp(stats["xp"])
+            rank, total = _level_rank(self.guild, uid)
+            bar, pct = _xp_progress_bar(xp_in, need, 14)
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            avatar_bytes = await _fetch_avatar_bytes(member.display_avatar.url)
+            card = await asyncio.to_thread(
+                _build_rank_card, member.display_name, avatar_bytes, lvl, xp_in, need,
+                rank, total, stats["messages"],
+            )
+            file = discord.File(card, filename="rank.png")
+            emb = discord.Embed(
+                title=f"{E('inv_top', '🏆')} 𝐗𝐏 𝐏𝐑𝐎𝐅𝐈𝐋𝐄",
+                description=(
+                    f"**{member.mention}**\n\n"
+                    f"{E('inv_active', '🔥')} **Level** `{lvl}`  •  **Rank** `#{rank}` / `{total}`\n"
+                    f"✨ **Total XP** `{stats['xp']:,}`  •  **Messages** `{stats['messages']:,}`\n"
+                    f"`{bar}` **{pct}%** — `{xp_in:,}/{need:,}` XP to Level {lvl + 1}"
+                ),
+                color=0x2F7CF6,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="MCXSUPERX • XP System", icon_url=member.display_avatar.url)
+            emb.set_image(url="attachment://rank.png")
+            emb.set_footer(text=_clean_footer(self.guild, f"Requested by {interaction.user.display_name}"))
+            await interaction.followup.send(embed=emb, file=file)
+        except Exception as e:
+            print(f"[!] hub xp failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not load your XP profile: {e}", ephemeral=True)
+
+    async def _xplb(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            caller = interaction.user if isinstance(interaction.user, discord.Member) else self.guild.get_member(interaction.user.id)
+            await interaction.followup.send(embed=_xplb_embed(self.guild, caller))
+        except Exception as e:
+            print(f"[!] hub xplb failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not load the XP leaderboard: {e}", ephemeral=True)
+
+    async def on_timeout(self):
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="games", description="Mini games hub — play MC Guess, True/False, Reaction Race, Tic-Tac-Toe and more")
+async def games_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This command can only be used inside a server.", ephemeral=True)
+        return
+    try:
+        view = GamesHubView(guild)
+        await interaction.response.send_message(embed=_games_hub_embed(guild), view=view)
+        view.message = await interaction.original_response()
+    except Exception as e:
+        print(f"[!] games hub failed: {e}", flush=True)
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -5399,6 +5657,7 @@ def create_bot(privileged: bool):
     tree.add_command(reactionrace_cmd)
     tree.add_command(tictactoe_cmd)
     tree.add_command(SlowmodeGroup())
+    tree.add_command(games_cmd)
 
     @tree.command(name="xp", description="Show a member's XP, level and rank")
     @app_commands.describe(user="Member whose XP to view (optional)")
