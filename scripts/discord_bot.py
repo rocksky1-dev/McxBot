@@ -5375,6 +5375,901 @@ class SlowmodeGroup(app_commands.Group):
         await interaction.followup.send(embed=emb, ephemeral=True)
 
 
+# ----- Application letter icons (bot-level emojis, no server emojis needed) -----
+_LETTER_IDS = {
+    "A": "1588455185364160603", "B": "1588455193413025878", "C": "1588455200731959464",
+    "D": "1588455209028288573", "E": "1588455217425547456", "F": "1588455225528688781",
+    "G": "1588455233506377770", "H": "1588455241055998102", "I": "1588455249801379870",
+    "J": "1588455260391739392", "K": "1588455268021313647", "L": "1588455277068419164",
+    "M": "1588455287520633046", "N": "1588455294864986203", "O": "1588455302708207616",
+    "P": "1588455311306395812", "Q": "1588455320764686437", "R": "1588455328025153588",
+    "S": "1588455335654592653", "T": "1588455346089754795", "U": "1588455354952458240",
+    "V": "1588455364305756391", "W": "1588455372426051584", "X": "1588455382169419877",
+    "Y": "1588455391145103502", "Z": "1588455405065994270",
+}
+
+
+def _letter_emoji(ch: str) -> str:
+    ch = (ch or "").upper()
+    eid = _LETTER_IDS.get(ch)
+    if eid:
+        return f"<:letter_{ch.lower()}:{eid}>"
+    return ch
+
+
+def _letter_partial(ch: str):
+    ch = (ch or "").upper()
+    eid = _LETTER_IDS.get(ch)
+    if not eid:
+        return None
+    try:
+        return discord.PartialEmoji(name=f"letter_{ch.lower()}", id=int(eid))
+    except Exception:
+        return None
+
+
+def _word_letters(word: str, sep: str = " ") -> str:
+    return sep.join(_letter_emoji(c) for c in (word or "").upper() if c.isalpha())
+
+
+async def _ai_json(system: str, user: str, max_tokens: int = 400, timeout: int = 30):
+    raw = await chat_completion(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature=0.9, top_p=0.9, max_tokens=max_tokens, timeout=timeout,
+    )
+    text = clean_final_reply(raw).strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    first_obj = text.find("{")
+    first_arr = text.find("[")
+    if first_arr != -1 and (first_obj == -1 or first_arr < first_obj):
+        start = first_arr
+        end = text.rfind("]")
+    else:
+        start = first_obj
+        end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("AI response did not contain JSON")
+    return json.loads(text[start:end + 1])
+
+
+# ----- Unscramble -----
+UNSCRAMBLE_BANK = [
+    ("Creeper", "Green silent mob that explodes when it gets close", "Mob"),
+    ("Diamond", "Shiny blue gem used for the strongest classic gear", "Item"),
+    ("Enderman", "Tall dark mob that teleports and hates water", "Mob"),
+    ("Obsidian", "Very hard purple-black block used for Nether portals", "Block"),
+    ("Netherite", "Strongest gear material found in the Nether", "Item"),
+    ("Villager", "Trades emeralds for useful items", "Mob"),
+    ("Enchanting", "Table used with lapis and XP to power up gear", "Block"),
+    ("Redstone", "Dust that powers circuits and machines", "Item"),
+    ("Elytra", "Wings you wear in the chest slot to glide", "Item"),
+    ("Beacon", "Shines a beam into the sky and gives nearby buffs", "Block"),
+    ("Axolotl", "Cute pink aquatic mob that helps in fights", "Mob"),
+    ("Totem", "Of Undying — saves you from death once", "Item"),
+    ("Piston", "Pushes blocks when powered by redstone", "Block"),
+    ("Furnace", "Smelts ores and cooks food", "Block"),
+    ("Shulker", "Box that keeps items safe when broken", "Item"),
+    ("Warden", "Blind deep dark boss that hunts by sound", "Mob"),
+    ("Pumpkin", "Orange block carved into a spooky face", "Block"),
+    ("Trident", "Three-pronged weapon dropped by Drowned", "Item"),
+    ("Ghast", "Big white Nether mob that shoots fireballs", "Mob"),
+    ("Piglin", "Nether mob that loves gold ingots", "Mob"),
+]
+
+
+def _shuffle_word(word: str) -> str:
+    letters = list(word.upper())
+    if len(letters) < 3:
+        return word.upper()
+    for _ in range(8):
+        shuffled = letters[:]
+        random.shuffle(shuffled)
+        if "".join(shuffled) != "".join(letters):
+            return "".join(shuffled)
+    return "".join(reversed(letters))
+
+
+async def _ai_unscramble_data():
+    try:
+        recent = [str(x) for x in (STATE.get("unscramble_recent") or [])][-15:]
+        system = (
+            "You create a Minecraft word unscramble challenge.\n"
+            "Reply with ONLY valid JSON, no markdown.\n"
+            'Format: {"answer": "Creeper", "hint": "Green silent mob that explodes when close", "category": "Mob"}\n'
+            "Rules: answer is ONE real Minecraft mob/item/block/biome word (letters only, 4-11 letters). "
+            "hint is one clear English sentence (max 100 chars) that describes it without using the word. "
+            "category is Mob, Item, Block or Biome."
+        )
+        user = "Create one fresh challenge now. Avoid: " + (", ".join(recent) if recent else "none")
+        data = await _ai_json(system, user, max_tokens=160)
+        answer = re.sub(r"[^A-Za-z]", "", str(data.get("answer") or ""))
+        hint = str(data.get("hint") or "").strip()[:120]
+        category = str(data.get("category") or "Minecraft").strip().title()[:20]
+        if 4 <= len(answer) <= 11 and len(hint) >= 8:
+            recent.append(answer)
+            STATE["unscramble_recent"] = recent[-20:]
+            save_state(STATE)
+            return answer.upper(), hint, category
+    except Exception as e:
+        print(f"[!] AI unscramble failed, using local bank: {e}", flush=True)
+    answer, hint, category = random.choice(UNSCRAMBLE_BANK)
+    return answer.upper(), hint, category
+
+
+class UnscrambleGuessModal(discord.ui.Modal, title="Unscramble — Your Guess"):
+    def __init__(self, view):
+        super().__init__(timeout=60)
+        self.view_ref = view
+        self.word_input = discord.ui.TextInput(
+            label="Type the unscrambled word", placeholder="e.g. CREEPER",
+            min_length=2, max_length=20, required=True,
+        )
+        self.add_item(self.word_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.view_ref.handle_guess(interaction, str(self.word_input.value))
+
+
+class UnscrambleView(discord.ui.View):
+    def __init__(self, guild, channel, answer: str, scrambled: str, hint: str, category: str, started_at: float):
+        super().__init__(timeout=60)
+        self.guild = guild
+        self.channel = channel
+        self.answer = answer
+        self.scrambled = scrambled
+        self.hint = hint
+        self.category = category
+        self.started_at = started_at
+        self.done = False
+        self.message = None
+        self.animating = False
+        guess_btn = discord.ui.Button(label="Guess Answer", style=discord.ButtonStyle.primary)
+        em = _inv_partial(guild, "mc_guess")
+        if em is not None:
+            guess_btn.emoji = em
+        guess_btn.callback = self._open_modal
+        self.guess_btn = guess_btn
+        self.add_item(guess_btn)
+
+    def _embed(self) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        emb = discord.Embed(
+            title=f"{E('mc_guess', '🔤')} 𝐔𝐍𝐒𝐂𝐑𝐀𝐌𝐁𝐋𝐄",
+            description=(
+                f"## {_word_letters(self.scrambled)}\n\n"
+                f"**Hint:** {self.hint}\n\n"
+                f"{E('heart_rainbow', '💖')} **Open to everyone** — click **Guess Answer** and type the word. "
+                f"First correct answer wins!"
+            ),
+            color=0x6366F1,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.add_field(name="Category", value=f"`{self.category}`", inline=True)
+        emb.add_field(name="Letters", value=f"`{len(self.scrambled)}`", inline=True)
+        emb.add_field(name="Time Limit", value="`60 seconds`", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "Unscramble • Type your answer to win XP"))
+        return emb
+
+    def _win_embed(self, winner, xp: int, bonus: int, elapsed: float, frame: int = 0) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        answer_art = _word_letters(self.answer)
+        if frame == 0:
+            title = f"{E('al_sparkles', '✨')} 𝐔𝐍𝐒𝐂𝐑𝐀𝐌𝐁𝐋𝐈𝐍𝐆..."
+            desc = f"## {answer_art}\n\n> Decoding the word..."
+            color = 0x6366F1
+        elif frame == 1:
+            title = f"{E('al_party', '🎉')} 𝐔𝐍𝐒𝐂𝐑𝐀𝐌𝐁𝐋𝐄𝐃! {E('al_party', '🎉')}"
+            desc = (
+                f"## {answer_art}\n\n"
+                f"{E('inv_top', '🏆')} **Winner:** {winner.mention}\n"
+                f"⏱️ **Time:** `{elapsed:.1f}s` • ⚡ **Speed Bonus:** `+{bonus} XP`\n"
+                f"🎁 **Reward:** **+{xp} XP**"
+            )
+            color = 0x22C55E
+        else:
+            title = f"{E('al_party', '🎉')} 𝐕𝐈𝐂𝐓𝐎𝐑𝐘! {E('heart_rainbow', '💖')}"
+            desc = (
+                f"## {answer_art}\n\n"
+                f"{E('al_trophy', '🏆')} **{winner.mention}** unscrambled it first!\n"
+                f"⏱️ `{elapsed:.1f}s` • ⚡ `+{bonus} XP` bonus • 🎁 **+{xp} XP** total\n\n"
+                f"> {E('a_verified', '✅')} **{self.answer.title()}** — {self.hint}"
+            )
+            color = 0xFACC15
+        emb = discord.Embed(
+            title=title, description=desc, color=color,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.set_thumbnail(url=winner.display_avatar.url)
+        emb.set_footer(text=_clean_footer(self.guild, "Unscramble • Round Complete"))
+        return emb
+
+    async def _open_modal(self, interaction: discord.Interaction):
+        if self.done:
+            await interaction.response.send_message("This round has already ended.", ephemeral=True)
+            return
+        await interaction.response.send_modal(UnscrambleGuessModal(self))
+
+    async def handle_guess(self, interaction: discord.Interaction, raw: str):
+        if self.done:
+            await interaction.response.send_message("This round has already ended.", ephemeral=True)
+            return
+        guess = re.sub(r"[^A-Za-z]", "", raw or "").upper()
+        if guess != self.answer:
+            await interaction.response.send_message(
+                f"❌ **{raw.strip()[:30]}** is not correct — try again!", ephemeral=True
+            )
+            return
+        self.done = True
+        self.animating = True
+        self.guess_btn.disabled = True
+        elapsed = max(0.0, time.time() - self.started_at)
+        bonus = max(0, int((50.0 - elapsed) / 5.0))
+        xp = 20 + bonus
+        await interaction.response.send_message(
+            f"🎉 Correct! **{self.answer.title()}** — **+{xp} XP** earned.", ephemeral=True
+        )
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=self._win_embed(interaction.user, xp, bonus, elapsed, 0), view=self)
+                await asyncio.sleep(0.45)
+                await self.message.edit(embed=self._win_embed(interaction.user, xp, bonus, elapsed, 1), view=self)
+                await asyncio.sleep(0.45)
+                await self.message.edit(embed=self._win_embed(interaction.user, xp, bonus, elapsed, 2), view=self)
+            except Exception:
+                pass
+        self.animating = False
+        await _award_xp(interaction.user, xp, self.channel)
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self.done = True
+        self.guess_btn.disabled = True
+        if self.message is not None:
+            try:
+                E = lambda n, d: _inv_emoji(self.guild, n, d)
+                emb = discord.Embed(
+                    title="⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏",
+                    description=(
+                        f"Nobody unscrambled the word in time.\n\n"
+                        f"**Answer:** ## {_word_letters(self.answer)}\n"
+                        f"Start a new round with `/unscramble`."
+                    ),
+                    color=0x64748B,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc),
+                )
+                emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+                emb.set_footer(text=_clean_footer(self.guild, "Unscramble"))
+                await self.message.edit(embed=emb, view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="unscramble", description="Unscramble the Minecraft word — open to everyone, first correct guess wins!")
+async def unscramble_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This game can only be played inside a server.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    try:
+        answer, hint, category = await _ai_unscramble_data()
+        scrambled = _shuffle_word(answer)
+        view = UnscrambleView(guild, interaction.channel, answer, scrambled, hint, category, time.time())
+        view.message = await interaction.followup.send(embed=view._embed(), view=view, wait=True)
+    except Exception as e:
+        print(f"[!] unscramble failed: {e}", flush=True)
+        await interaction.followup.send(f"Could not start Unscramble: {e}", ephemeral=True)
+
+
+# ----- Math Rush -----
+def _local_math_question():
+    a = random.randint(11, 49)
+    b = random.randint(3, 19)
+    op = random.choice(["+", "×", "-"])
+    if op == "+":
+        ans = a + b
+        q = f"{a} + {b}"
+    elif op == "×":
+        a = random.randint(3, 19)
+        b = random.randint(3, 15)
+        ans = a * b
+        q = f"{a} × {b}"
+    else:
+        a = random.randint(20, 99)
+        b = random.randint(2, 19)
+        ans = a - b
+        q = f"{a} − {b}"
+    wrong = set()
+    while len(wrong) < 3:
+        delta = random.choice([-1, 1, -2, 2, -3, 3, 10, -10])
+        cand = ans + delta
+        if cand == ans or cand < 0 or cand in wrong:
+            continue
+        wrong.add(cand)
+    return q, int(ans), [int(x) for x in wrong]
+
+
+async def _ai_math_data():
+    try:
+        system = (
+            "You create quick mental-math questions for a Discord race.\n"
+            "Reply with ONLY valid JSON, no markdown.\n"
+            'Format: {"question": "17 × 6", "answer": 102, "wrong": [96, 108, 112]}\n'
+            "Rules: simple arithmetic (+, -, ×) with whole numbers, answer between 1 and 500, "
+            "question max 20 chars, exactly 3 plausible wrong integer answers, all different from the answer."
+        )
+        data = await _ai_json(system, "Create one fresh quick math question now.", max_tokens=140)
+        q = str(data.get("question") or "").strip()[:30]
+        ans = int(data.get("answer"))
+        wrong = []
+        for x in (data.get("wrong") or []):
+            xi = int(x)
+            if xi != ans and xi >= 0 and xi not in wrong:
+                wrong.append(xi)
+        if q and 0 <= ans <= 10000 and len(wrong) >= 3:
+            return q, ans, wrong[:3]
+    except Exception as e:
+        print(f"[!] AI math failed, using local: {e}", flush=True)
+    return _local_math_question()
+
+
+class MathRushView(discord.ui.View):
+    def __init__(self, guild, channel, question: str, answer: int, options, started_at: float):
+        super().__init__(timeout=25)
+        self.guild = guild
+        self.channel = channel
+        self.question = question
+        self.answer = int(answer)
+        self.options = options
+        self.started_at = started_at
+        self.done = False
+        self.attempted: set[int] = set()
+        self.message = None
+        guess_em = _inv_partial(guild, "mc_guess")
+        for i, opt in enumerate(options):
+            btn = discord.ui.Button(label=str(opt), style=discord.ButtonStyle.primary, row=i // 2)
+            if guess_em is not None:
+                btn.emoji = guess_em
+            btn.callback = self._make_cb(int(opt))
+            self.add_item(btn)
+
+    def _embed(self) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        emb = discord.Embed(
+            title=f"{E('al_sparkles', '⚡')} 𝐌𝐀𝐓𝐇 𝐑𝐔𝐒𝐇",
+            description=(
+                f"## {self.question} = ?\n\n"
+                f"{E('heart_rainbow', '💖')} **Open to everyone** — pick the correct answer fast! "
+                f"First correct answer wins."
+            ),
+            color=0x0EA5E9,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.add_field(name="Time Limit", value="`25 seconds`", inline=True)
+        emb.add_field(name="Reward", value="`+10 XP + Speed Bonus`", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "Math Rush • Wrong options get locked"))
+        return emb
+
+    def _make_cb(self, opt: int):
+        async def _cb(interaction: discord.Interaction):
+            if interaction.user.bot:
+                return
+            if self.done:
+                await interaction.response.send_message("This round has already ended.", ephemeral=True)
+                return
+            if interaction.user.id in self.attempted:
+                await interaction.response.send_message("You already tried this round — wait for the next one.", ephemeral=True)
+                return
+            self.attempted.add(interaction.user.id)
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            if opt != self.answer:
+                for item in self.children:
+                    if isinstance(item, discord.ui.Button) and item.label == str(opt):
+                        item.style = discord.ButtonStyle.danger
+                        item.disabled = True
+                await interaction.response.send_message(f"❌ **{opt}** is not correct — try again next round!", ephemeral=True)
+                try:
+                    await interaction.message.edit(view=self)
+                except Exception:
+                    pass
+                return
+            self.done = True
+            elapsed = max(0.0, time.time() - self.started_at)
+            bonus = max(0, int((20.0 - elapsed) / 2.5))
+            xp = 10 + bonus
+            for item in self.children:
+                item.disabled = True
+                if isinstance(item, discord.ui.Button) and item.label == str(self.answer):
+                    item.style = discord.ButtonStyle.success
+            emb = discord.Embed(
+                title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}",
+                description=(
+                    f"## {self.question} = {self.answer}\n\n"
+                    f"{E('inv_top', '🏆')} **Winner:** {interaction.user.mention}\n"
+                    f"⏱️ **Time:** `{elapsed:.1f}s` • ⚡ **Speed Bonus:** `+{bonus} XP`\n"
+                    f"🎁 **Reward:** **+{xp} XP**"
+                ),
+                color=0x22C55E,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+            emb.set_thumbnail(url=interaction.user.display_avatar.url)
+            emb.set_footer(text=_clean_footer(self.guild, "Math Rush • Round Complete"))
+            try:
+                await interaction.response.edit_message(embed=emb, view=self)
+            except Exception:
+                pass
+            await _award_xp(interaction.user, xp, self.channel)
+        return _cb
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self.done = True
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                emb = discord.Embed(
+                    title="⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏",
+                    description=f"Nobody answered in time.\n\n**Correct answer:** **{self.answer}**\nStart a new round with `/mathrush`.",
+                    color=0x64748B,
+                )
+                emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+                emb.set_footer(text=_clean_footer(self.guild, "Math Rush"))
+                await self.message.edit(embed=emb, view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="mathrush", description="Quick math race — open to everyone, first correct answer wins!")
+async def mathrush_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This game can only be played inside a server.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    try:
+        q, ans, wrong = await _ai_math_data()
+        options = [ans] + list(wrong)
+        random.shuffle(options)
+        view = MathRushView(guild, interaction.channel, q, ans, options, time.time())
+        view.message = await interaction.followup.send(embed=view._embed(), view=view, wait=True)
+    except Exception as e:
+        print(f"[!] mathrush failed: {e}", flush=True)
+        await interaction.followup.send(f"Could not start Math Rush: {e}", ephemeral=True)
+
+
+# ----- Guess the Mob (Emoji Riddles) -----
+GUESS_MOB_BANK = [
+    ("👁️🟣", "Enderman", "Tall dark mob that teleports and hates water", "Mob", ["Creeper", "Zombie", "Skeleton"]),
+    ("💥🟢", "Creeper", "Green silent mob that explodes when close", "Mob", ["Slime", "Zombie", "Spider"]),
+    ("🔥😭", "Ghast", "Big white Nether mob that shoots fireballs", "Mob", ["Blaze", "Wither", "Phantom"]),
+    ("🦯🌑", "Warden", "Blind deep dark boss that hunts by sound", "Mob", ["Wither", "Enderman", "Golem"]),
+    ("🐝🌻", "Bee", "Small yellow mob that pollinates flowers", "Mob", ["Parrot", "Bat", "Axolotl"]),
+    ("🦎💧", "Axolotl", "Cute pink aquatic mob that helps you fight", "Mob", ["Dolphin", "Squid", "Turtle"]),
+    ("🐷⚱️", "Piglin", "Nether mob that adores gold ingots", "Mob", ["Villager", "Hoglin", "Zombified Piglin"]),
+    ("🐺🦴", "Wolf", "Tamed with bones and protects its owner", "Mob", ["Fox", "Cat", "Dog"]),
+    ("🧟💚", "Zombie", "Common undead mob that spawns at night", "Mob", ["Husk", "Drowned", "Skeleton"]),
+    ("🏹💀", "Skeleton", "Bone-shooting mob that burns in sunlight", "Mob", ["Stray", "Zombie", "Wither Skeleton"]),
+    ("🕷️🧵", "Spider", "Climbs walls and drops string", "Mob", ["Cave Spider", "Silverfish", "Endermite"]),
+    ("⚡🐉", "Ender Dragon", "Final boss fought in the End dimension", "Boss", ["Wither", "Warden", "Elder Guardian"]),
+]
+
+
+async def _ai_guessmob_data():
+    try:
+        recent = [str(x) for x in (STATE.get("guessmob_recent") or [])][-15:]
+        system = (
+            "You create Minecraft emoji guessing riddles.\n"
+            "Reply with ONLY valid JSON, no markdown.\n"
+            'Format: {"emojis": "👁️🟣", "answer": "Enderman", "hint": "Tall dark mob that teleports", '
+            '"category": "Mob", "wrong": ["Creeper", "Zombie", "Skeleton"]}\n'
+            "Rules: emojis are 2-4 fitting emojis (no text, no spoilers), answer is one real Minecraft mob/item/block/boss, "
+            "hint is one short English sentence without the answer, wrong has exactly 3 other real Minecraft things from the same category."
+        )
+        user = "Create one fresh riddle now. Avoid: " + (", ".join(recent) if recent else "none")
+        data = await _ai_json(system, user, max_tokens=200)
+        emojis = str(data.get("emojis") or "").strip()[:24]
+        answer = str(data.get("answer") or "").strip()[:40]
+        hint = str(data.get("hint") or "").strip()[:120]
+        category = str(data.get("category") or "Mob").strip().title()[:20]
+        wrong = []
+        for w in (data.get("wrong") or []):
+            w = str(w).strip()[:40]
+            if w and w.lower() != answer.lower() and w.lower() not in [x.lower() for x in wrong]:
+                wrong.append(w)
+        if emojis and len(answer) >= 2 and len(hint) >= 8 and len(wrong) >= 3:
+            recent.append(answer)
+            STATE["guessmob_recent"] = recent[-20:]
+            save_state(STATE)
+            return emojis, answer, hint, category, wrong[:3]
+    except Exception as e:
+        print(f"[!] AI guessmob failed, using local bank: {e}", flush=True)
+    emojis, answer, hint, category, wrong = random.choice(GUESS_MOB_BANK)
+    return emojis, answer, hint, category, list(wrong)
+
+
+class GuessMobView(discord.ui.View):
+    def __init__(self, guild, channel, emojis: str, answer: str, hint: str, category: str, options, started_at: float):
+        super().__init__(timeout=45)
+        self.guild = guild
+        self.channel = channel
+        self.emojis = emojis
+        self.answer = answer
+        self.hint = hint
+        self.category = category
+        self.options = options
+        self.started_at = started_at
+        self.done = False
+        self.attempted: set[int] = set()
+        self.message = None
+        guess_em = _inv_partial(guild, "mc_guess")
+        for i, opt in enumerate(options):
+            btn = discord.ui.Button(label=opt, style=discord.ButtonStyle.primary, row=i // 2)
+            if guess_em is not None:
+                btn.emoji = guess_em
+            btn.callback = self._make_cb(opt)
+            self.add_item(btn)
+
+    def _embed(self) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        emb = discord.Embed(
+            title=f"{E('mc_guess', '🎭')} 𝐆𝐔𝐄𝐒𝐒 𝐓𝐇𝐄 𝐌𝐎𝐁",
+            description=(
+                f"# {self.emojis}\n\n"
+                f"**Hint:** {self.hint}\n\n"
+                f"{E('heart_rainbow', '💖')} **Open to everyone** — who or what is this? "
+                f"First correct answer wins!"
+            ),
+            color=0x8B5CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.add_field(name="Category", value=f"`{self.category}`", inline=True)
+        emb.add_field(name="Time Limit", value="`45 seconds`", inline=True)
+        emb.add_field(name="Reward", value="`+15 XP + Speed Bonus`", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "Emoji Riddle • Wrong options get locked"))
+        return emb
+
+    def _make_cb(self, opt):
+        async def _cb(interaction: discord.Interaction):
+            if interaction.user.bot:
+                return
+            if self.done:
+                await interaction.response.send_message("This round has already ended.", ephemeral=True)
+                return
+            if interaction.user.id in self.attempted:
+                await interaction.response.send_message("You already tried this round — wait for the next one.", ephemeral=True)
+                return
+            self.attempted.add(interaction.user.id)
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            if opt != self.answer:
+                for item in self.children:
+                    if isinstance(item, discord.ui.Button) and item.label == opt:
+                        item.style = discord.ButtonStyle.danger
+                        item.disabled = True
+                await interaction.response.send_message(f"❌ **{opt}** is not correct — try again next round!", ephemeral=True)
+                try:
+                    await interaction.message.edit(view=self)
+                except Exception:
+                    pass
+                return
+            self.done = True
+            elapsed = max(0.0, time.time() - self.started_at)
+            bonus = max(0, int((38.0 - elapsed) / 3.0))
+            xp = 15 + bonus
+            for item in self.children:
+                item.disabled = True
+                if isinstance(item, discord.ui.Button) and item.label == self.answer:
+                    item.style = discord.ButtonStyle.success
+            emb = discord.Embed(
+                title=f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}",
+                description=(
+                    f"# {self.emojis}\n\n"
+                    f"## {self.answer}\n\n"
+                    f"{E('inv_top', '🏆')} **Winner:** {interaction.user.mention}\n"
+                    f"⏱️ **Time:** `{elapsed:.1f}s` • ⚡ **Speed Bonus:** `+{bonus} XP`\n"
+                    f"🎁 **Reward:** **+{xp} XP**"
+                ),
+                color=0x22C55E,
+                timestamp=datetime.datetime.now(datetime.timezone.utc),
+            )
+            emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+            emb.set_thumbnail(url=interaction.user.display_avatar.url)
+            emb.set_footer(text=_clean_footer(self.guild, "Guess the Mob • Round Complete"))
+            try:
+                await interaction.response.edit_message(embed=emb, view=self)
+            except Exception:
+                pass
+            await _award_xp(interaction.user, xp, self.channel)
+        return _cb
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self.done = True
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                emb = discord.Embed(
+                    title="⌛ 𝐓𝐈𝐌𝐄 𝐔𝐏",
+                    description=f"Nobody guessed in time.\n\n**Answer:** **{self.answer}**\nStart a new round with `/guessmob`.",
+                    color=0x64748B,
+                )
+                emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+                emb.set_footer(text=_clean_footer(self.guild, "Guess the Mob"))
+                await self.message.edit(embed=emb, view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="guessmob", description="Emoji riddle — guess the Minecraft mob! Open to everyone.")
+async def guessmob_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This game can only be played inside a server.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    try:
+        emojis, answer, hint, category, wrong = await _ai_guessmob_data()
+        options = [answer] + list(wrong)
+        random.shuffle(options)
+        view = GuessMobView(guild, interaction.channel, emojis, answer, hint, category, options, time.time())
+        view.message = await interaction.followup.send(embed=view._embed(), view=view, wait=True)
+    except Exception as e:
+        print(f"[!] guessmob failed: {e}", flush=True)
+        await interaction.followup.send(f"Could not start Guess the Mob: {e}", ephemeral=True)
+
+
+# ----- Trivia (AI, open to everyone) -----
+TRIVIA_BANK = [
+    {"question": "Which mob explodes when it gets close to a player?", "options": ["Creeper", "Zombie", "Skeleton", "Spider"], "answer": "Creeper", "category": "Minecraft"},
+    {"question": "What material is used to craft a Nether portal frame?", "options": ["Obsidian", "Stone", "Iron", "Netherrack"], "answer": "Obsidian", "category": "Minecraft"},
+    {"question": "Which item lets you glide through the air?", "options": ["Elytra", "Trident", "Crossbow", "Shield"], "answer": "Elytra", "category": "Minecraft"},
+    {"question": "What do Piglins love to barter with?", "options": ["Gold Ingots", "Diamonds", "Emeralds", "Iron Ingots"], "answer": "Gold Ingots", "category": "Minecraft"},
+    {"question": "Which dimension is home to the Enderman's boss?", "options": ["The End", "The Nether", "Overworld", "Deep Dark"], "answer": "The End", "category": "Minecraft"},
+    {"question": "What is the strongest gear material in Minecraft?", "options": ["Netherite", "Diamond", "Iron", "Gold"], "answer": "Netherite", "category": "Minecraft"},
+    {"question": "Which mob is tamed using bones?", "options": ["Wolf", "Cat", "Horse", "Parrot"], "answer": "Wolf", "category": "Minecraft"},
+    {"question": "What does a Beacon need to activate?", "options": ["Nether Star", "Blaze Rod", "Eye of Ender", "Totem"], "answer": "Nether Star", "category": "Minecraft"},
+    {"question": "What do you collect to enchant items at an Enchanting Table?", "options": ["Lapis Lazuli + XP", "Gold + XP", "Emeralds", "Redstone"], "answer": "Lapis Lazuli + XP", "category": "Minecraft"},
+    {"question": "Which mob shoots fireballs in the Nether?", "options": ["Ghast", "Piglin", "Blaze", "Wither Skeleton"], "answer": "Ghast", "category": "Minecraft"},
+]
+
+
+async def _ai_trivia_questions(n: int = 5):
+    try:
+        system = (
+            "You create a fun trivia quiz for a Minecraft Discord server.\n"
+            "Reply with ONLY a valid JSON array, no markdown.\n"
+            'Format: [{"question": "...", "options": ["A", "B", "C", "D"], "answer": "A", "category": "Minecraft"}]\n'
+            f"Create exactly {n} questions. Mix Minecraft (majority) with general knowledge, movies and anime. "
+            "Each question has 4 unique short options (max 40 chars), exactly one correct answer matching one option exactly, "
+            "no emoji in options, friendly for all ages."
+        )
+        data = await _ai_json(system, f"Create {n} fresh trivia questions now.", max_tokens=900, timeout=40)
+        if isinstance(data, dict):
+            data = data.get("questions") or []
+        out = []
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            q = str(item.get("question") or "").strip()[:200]
+            opts = [str(x).strip()[:60] for x in (item.get("options") or []) if str(x).strip()]
+            ans = str(item.get("answer") or "").strip()[:60]
+            cat = str(item.get("category") or "Trivia").strip().title()[:20]
+            if len(q) < 8 or len(opts) != 4 or ans not in opts:
+                continue
+            out.append({"question": q, "options": opts, "answer": ans, "category": cat})
+            if len(out) >= n:
+                break
+        if len(out) >= min(3, n):
+            return out[:n]
+    except Exception as e:
+        print(f"[!] AI trivia failed, using local bank: {e}", flush=True)
+    return random.sample(TRIVIA_BANK, k=min(n, len(TRIVIA_BANK)))
+
+
+class TriviaView(discord.ui.View):
+    def __init__(self, guild, channel, questions):
+        super().__init__(timeout=300)
+        self.guild = guild
+        self.channel = channel
+        self.questions = questions
+        self.index = 0
+        self.current = questions[0]
+        self.attempted: set[int] = set()
+        self.solved = False
+        self.winner = None
+        self.winners_by_q: list[str] = []
+        self.message = None
+        self._build_question()
+
+    def _header_embed(self, title: str, description: str, color: int) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        emb = discord.Embed(
+            title=title, description=description, color=color,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.add_field(name="Category", value=f"`{self.current.get('category', 'Trivia')}`", inline=True)
+        emb.add_field(name="Question", value=f"`{self.index + 1}/{len(self.questions)}`", inline=True)
+        emb.add_field(name="Reward", value="`+8 XP` per correct", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "Trivia • Open to everyone"))
+        return emb
+
+    def _question_embed(self) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        q = self.current
+        emb = discord.Embed(
+            title=f"{E('mc_guess', '🧠')} 𝐓𝐑𝐈𝐕𝐈𝐀  •  𝐐𝐔𝐄𝐒𝐓𝐈𝐎𝐍 {self.index + 1}/{len(self.questions)}",
+            description=(
+                f"## {q['question']}\n\n"
+                f"{E('heart_rainbow', '💖')} **Open to everyone** — first correct answer wins `+8 XP`!"
+            ),
+            color=0x2F7CF6,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.add_field(name="Category", value=f"`{q.get('category', 'Trivia')}`", inline=True)
+        emb.add_field(name="Question", value=f"`{self.index + 1}/{len(self.questions)}`", inline=True)
+        emb.add_field(name="Reward", value="`+8 XP`", inline=True)
+        emb.set_footer(text=_clean_footer(self.guild, "Trivia • Wrong options get locked"))
+        return emb
+
+    def _build_question(self):
+        self.clear_items()
+        self.attempted = set()
+        self.solved = False
+        self.winner = None
+        letters = ["A", "B", "C", "D"]
+        for i, opt in enumerate(self.current["options"]):
+            btn = discord.ui.Button(label=opt[:75], style=discord.ButtonStyle.primary, row=i // 2)
+            le = _letter_partial(letters[i])
+            if le is not None:
+                btn.emoji = le
+            btn.callback = self._make_answer_cb(opt)
+            self.add_item(btn)
+
+    def _build_next(self):
+        self.clear_items()
+        last = self.index >= len(self.questions) - 1
+        btn = discord.ui.Button(
+            label="See Results" if last else "Next Question",
+            style=discord.ButtonStyle.success,
+        )
+        em = _inv_partial(self.guild, "a_link") or _inv_partial(self.guild, "al_party")
+        if em is not None:
+            btn.emoji = em
+        btn.callback = self._next_cb
+        self.add_item(btn)
+
+    def _make_answer_cb(self, opt: str):
+        async def _cb(interaction: discord.Interaction):
+            if interaction.user.bot:
+                return
+            if self.solved:
+                await interaction.response.send_message("This question has already been answered.", ephemeral=True)
+                return
+            if interaction.user.id in self.attempted:
+                await interaction.response.send_message("You already tried this question — wait for the next one.", ephemeral=True)
+                return
+            self.attempted.add(interaction.user.id)
+            E = lambda n, d: _inv_emoji(self.guild, n, d)
+            ans = self.current["answer"]
+            if opt != ans:
+                for item in self.children:
+                    if isinstance(item, discord.ui.Button) and item.label == opt[:75]:
+                        item.style = discord.ButtonStyle.danger
+                        item.disabled = True
+                await interaction.response.send_message(f"❌ **{opt}** is not correct — try the next question!", ephemeral=True)
+                try:
+                    await interaction.message.edit(view=self)
+                except Exception:
+                    pass
+                return
+            self.solved = True
+            self.winner = interaction.user
+            xp = 8
+            for item in self.children:
+                item.disabled = True
+                if isinstance(item, discord.ui.Button):
+                    if item.label == ans[:75]:
+                        item.style = discord.ButtonStyle.success
+            self._build_next()
+            emb = self._question_embed()
+            emb.color = 0x22C55E
+            emb.title = f"{E('a_verified', '✅')} 𝐂𝐎𝐑𝐑𝐄𝐂𝐓! {E('al_party', '🎉')}"
+            emb.description = (
+                f"## {self.current['question']}\n\n"
+                f"**Answer:** **{ans}**\n\n"
+                f"{E('inv_top', '🏆')} **Winner:** {interaction.user.mention} — `+{xp} XP`\n"
+                f"Next question is ready below."
+            )
+            try:
+                await interaction.response.edit_message(embed=emb, view=self)
+            except Exception:
+                pass
+            self.winners_by_q.append(interaction.user.mention)
+            await _award_xp(interaction.user, xp, self.channel)
+        return _cb
+
+    async def _next_cb(self, interaction: discord.Interaction):
+        if interaction.user.bot:
+            return
+        if not self.solved:
+            await interaction.response.send_message("Answer the current question first.", ephemeral=True)
+            return
+        self.index += 1
+        if self.index >= len(self.questions):
+            self.clear_items()
+            emb = self._final_embed()
+            try:
+                await interaction.response.edit_message(embed=emb, view=self)
+            except Exception:
+                pass
+            return
+        self.current = self.questions[self.index]
+        self._build_question()
+        try:
+            await interaction.response.edit_message(embed=self._question_embed(), view=self)
+        except Exception:
+            pass
+
+    def _final_embed(self) -> discord.Embed:
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        winners = self.winners_by_q or []
+        lines = "\n".join(f"{i + 1}. {w}" for i, w in enumerate(winners)) if winners else "No winners this time."
+        emb = discord.Embed(
+            title=f"{E('al_party', '🎉')} 𝐓𝐑𝐈𝐕𝐈𝐀 𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄",
+            description=(
+                f"**Questions Played:** `{len(self.questions)}`\n\n"
+                f"{E('inv_top', '🏆')} **Round Winners**\n{lines}\n\n"
+                f"Start a new quiz with `/trivia`."
+            ),
+            color=0xFACC15,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        emb.set_author(name="MCXSUPERX • Mini Games", icon_url=_ai_brand_icon())
+        emb.set_footer(text=_clean_footer(self.guild, "Trivia • Thanks for playing"))
+        return emb
+
+    async def on_timeout(self):
+        if self.message is not None:
+            try:
+                for item in self.children:
+                    if isinstance(item, discord.ui.Button):
+                        item.disabled = True
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+
+@app_commands.command(name="trivia", description="AI trivia quiz — Minecraft, movies, anime and more! First correct answer wins XP.")
+async def trivia_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This game can only be played inside a server.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    try:
+        questions = await _ai_trivia_questions(5)
+        if not questions:
+            raise RuntimeError("No trivia questions generated")
+        view = TriviaView(guild, interaction.channel, questions)
+        view.message = await interaction.followup.send(embed=view._question_embed(), view=view, wait=True)
+    except Exception as e:
+        print(f"[!] trivia failed: {e}", flush=True)
+        await interaction.followup.send(f"Could not start Trivia: {e}", ephemeral=True)
+
+
 # ----- Games Hub (/games) -----
 def _games_hub_embed(guild) -> discord.Embed:
     E = lambda n, d: _inv_emoji(guild, n, d)
@@ -5385,19 +6280,22 @@ def _games_hub_embed(guild) -> discord.Embed:
             f"{E('mc_guess', '⛏️')} **MC Guess** — AI-generated Minecraft riddle. First correct guess wins.\n"
             f"{E('a_verified', '✅')} **True or False** — 5 rapid-fire Minecraft facts. `+6 XP` per correct.\n"
             f"{E('al_sparkles', '⚡')} **Reaction Race** — Wait for **GO!** then react fastest.\n"
-            f"{E('ttt_x', '❌')} **Tic-Tac-Toe** — Challenge a member or the AI. Winner gets `+30 XP`.\n\n"
+            f"{E('ttt_x', '❌')} **Tic-Tac-Toe** — Challenge a member or the AI. Winner gets `+30 XP`.\n"
+            f"{E('mc_guess', '🔤')} **Unscramble** — Decode the scrambled word with A–Z letter icons. First correct wins.\n"
+            f"{E('al_sparkles', '➕')} **Math Rush** — Solve the quick math before everyone else.\n"
+            f"{E('mc_guess', '🎭')} **Guess the Mob** — Emoji riddles for Minecraft mobs. First correct wins.\n"
+            f"{E('a_verified', '🧠')} **Trivia** — 5 questions on Minecraft, movies and anime.\n\n"
             f"{E('inv_active', '🔥')} **Games are open to everyone** — play as often as you like!"
         ),
         color=0x6366F1,
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     emb.set_author(name="MCXSUPERX • Mini Games Hub", icon_url=_ai_brand_icon())
-    emb.add_field(name="Games", value="`4 available`", inline=True)
+    emb.add_field(name="Games", value="`8 available`", inline=True)
     emb.add_field(name="Rewards", value="`XP on every win`", inline=True)
     emb.add_field(name="Cooldown", value="`None`", inline=True)
     emb.set_footer(text=_clean_footer(guild, "Choose a game below"))
     return emb
-
 
 class TicTacToeOpponentSelect(discord.ui.UserSelect):
     def __init__(self, guild, host):
@@ -5498,12 +6396,67 @@ class GamesHubView(discord.ui.View):
         return btn
 
     def _add_buttons(self):
-        self.add_item(self._btn("MC Guess", discord.ButtonStyle.primary, "mc_guess", "⛏️", self._mcguess))
-        self.add_item(self._btn("True or False", discord.ButtonStyle.primary, "a_verified", "✅", self._truefalse))
-        self.add_item(self._btn("Reaction Race", discord.ButtonStyle.primary, "al_sparkles", "⚡", self._reaction))
-        self.add_item(self._btn("Tic-Tac-Toe", discord.ButtonStyle.primary, "ttt_x", "❌", self._tictactoe))
-        self.add_item(self._btn("My XP", discord.ButtonStyle.secondary, "inv_active", "🔥", self._my_xp))
-        self.add_item(self._btn("XP Leaderboard", discord.ButtonStyle.secondary, "inv_top", "🏆", self._xplb))
+        b = lambda label, style, ename, fb, cb: self._btn(label, style, ename, fb, cb)
+        self.add_item(b("MC Guess", discord.ButtonStyle.primary, "mc_guess", "⛏️", self._mcguess))
+        self.add_item(b("True or False", discord.ButtonStyle.primary, "a_verified", "✅", self._truefalse))
+        self.add_item(b("Reaction Race", discord.ButtonStyle.primary, "al_sparkles", "⚡", self._reaction))
+        self.add_item(b("Tic-Tac-Toe", discord.ButtonStyle.primary, "ttt_x", "❌", self._tictactoe))
+        self.add_item(b("Unscramble", discord.ButtonStyle.primary, "mc_guess", "🔤", self._unscramble))
+        self.add_item(b("Math Rush", discord.ButtonStyle.primary, "al_sparkles", "➕", self._mathrush))
+        self.add_item(b("Guess the Mob", discord.ButtonStyle.primary, "mc_guess", "🎭", self._guessmob))
+        self.add_item(b("Trivia", discord.ButtonStyle.primary, "a_verified", "🧠", self._trivia))
+        self.add_item(b("My XP", discord.ButtonStyle.secondary, "inv_active", "🔥", self._my_xp))
+        self.add_item(b("XP Leaderboard", discord.ButtonStyle.secondary, "inv_top", "🏆", self._xplb))
+
+    async def _unscramble(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            answer, hint, category = await _ai_unscramble_data()
+            view = UnscrambleView(self.guild, interaction.channel, answer, _shuffle_word(answer), hint, category, time.time())
+            msg = await interaction.followup.send(embed=view._embed(), view=view, wait=True)
+            view.message = msg
+        except Exception as e:
+            print(f"[!] hub unscramble failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start Unscramble: {e}", ephemeral=True)
+
+    async def _mathrush(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            q, ans, wrong = await _ai_math_data()
+            options = [ans] + list(wrong)
+            random.shuffle(options)
+            view = MathRushView(self.guild, interaction.channel, q, ans, options, time.time())
+            msg = await interaction.followup.send(embed=view._embed(), view=view, wait=True)
+            view.message = msg
+        except Exception as e:
+            print(f"[!] hub mathrush failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start Math Rush: {e}", ephemeral=True)
+
+    async def _guessmob(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            emojis, answer, hint, category, wrong = await _ai_guessmob_data()
+            options = [answer] + list(wrong)
+            random.shuffle(options)
+            view = GuessMobView(self.guild, interaction.channel, emojis, answer, hint, category, options, time.time())
+            msg = await interaction.followup.send(embed=view._embed(), view=view, wait=True)
+            view.message = msg
+        except Exception as e:
+            print(f"[!] hub guessmob failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start Guess the Mob: {e}", ephemeral=True)
+
+    async def _trivia(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            questions = await _ai_trivia_questions(5)
+            if not questions:
+                raise RuntimeError("No trivia questions generated")
+            view = TriviaView(self.guild, interaction.channel, questions)
+            msg = await interaction.followup.send(embed=view._question_embed(), view=view, wait=True)
+            view.message = msg
+        except Exception as e:
+            print(f"[!] hub trivia failed: {e}", flush=True)
+            await interaction.followup.send(f"Could not start Trivia: {e}", ephemeral=True)
 
     async def _mcguess(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -5659,6 +6612,10 @@ def create_bot(privileged: bool):
     tree.add_command(tictactoe_cmd)
     tree.add_command(SlowmodeGroup())
     tree.add_command(games_cmd)
+    tree.add_command(unscramble_cmd)
+    tree.add_command(mathrush_cmd)
+    tree.add_command(guessmob_cmd)
+    tree.add_command(trivia_cmd)
 
     @tree.command(name="xp", description="Show a member's XP, level and rank")
     @app_commands.describe(user="Member whose XP to view (optional)")
