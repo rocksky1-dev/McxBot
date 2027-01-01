@@ -5477,7 +5477,7 @@ def create_bot(privileged: bool):
         await interaction.response.defer()
         guild = interaction.guild
         if guild is None:
-            await interaction.followup.send("Ye command sirf server me chalegi.", ephemeral=True)
+            await interaction.followup.send("This command can only be used inside a server.", ephemeral=True)
             return
         member = user or (interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id))
         if member is None:
