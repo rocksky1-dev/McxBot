@@ -4838,6 +4838,52 @@ def _ttt_winner(board):
     return None, ()
 
 
+def _ttt_best_move(board, bot_mark: str, human_mark: str) -> int:
+    """Minimax with slight randomness so the bot is fun but smart."""
+    empty = [i for i in range(9) if not board[i]]
+    if not empty:
+        return -1
+    if random.random() < 0.18:
+        return random.choice(empty)
+
+    def minimax(b, maximizing: bool):
+        winner, _ = _ttt_winner(b)
+        if winner == bot_mark:
+            return 1
+        if winner == human_mark:
+            return -1
+        if winner == "draw":
+            return 0
+        if maximizing:
+            best = -2
+            for i in range(9):
+                if not b[i]:
+                    b[i] = bot_mark
+                    best = max(best, minimax(b, False))
+                    b[i] = ""
+            return best
+        best = 2
+        for i in range(9):
+            if not b[i]:
+                b[i] = human_mark
+                best = min(best, minimax(b, True))
+                b[i] = ""
+        return best
+
+    best_score = -2
+    best_moves = []
+    for i in empty:
+        board[i] = bot_mark
+        score = minimax(board, False)
+        board[i] = ""
+        if score > best_score:
+            best_score = score
+            best_moves = [i]
+        elif score == best_score:
+            best_moves.append(i)
+    return random.choice(best_moves) if best_moves else random.choice(empty)
+
+
 class TicTacToeView(discord.ui.View):
     def __init__(self, guild, channel, player_x, player_o):
         super().__init__(timeout=180)
@@ -4845,10 +4891,12 @@ class TicTacToeView(discord.ui.View):
         self.channel = channel
         self.player_x = player_x
         self.player_o = player_o
+        self.bot_o = bool(getattr(player_o, "bot", False))
         self.board = [""] * 9
         self.turn = "X"
         self.done = False
         self.message = None
+        self._bot_task = None
         self.buttons = []
         for i in range(9):
             btn = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.secondary, row=i // 3)
@@ -4882,7 +4930,11 @@ class TicTacToeView(discord.ui.View):
             color = 0x8B5CF6
             current = self.player_x if self.turn == "X" else self.player_o
             mark = "❌" if self.turn == "X" else "⭕"
-            desc = f"**Turn:** {current.mention} — {mark}\n`X` = {self.player_x.display_name} • `O` = {self.player_o.display_name}"
+            if self.turn == "O" and self.bot_o:
+                turn_txt = f"**Turn:** {current.mention} (Bot) — {mark} `thinking...`"
+            else:
+                turn_txt = f"**Turn:** {current.mention} — {mark}"
+            desc = f"{turn_txt}\n`X` = {self.player_x.display_name} • `O` = {self.player_o.display_name}"
         emb = discord.Embed(
             title=title,
             description="\n".join(f"> {r}" for r in rows) + f"\n\n{desc}",
@@ -4943,7 +4995,56 @@ class TicTacToeView(discord.ui.View):
                     await interaction.response.edit_message(embed=self._embed(), view=self)
                 except Exception:
                     pass
+                if self.turn == "O" and self.bot_o:
+                    self._bot_task = asyncio.create_task(self._bot_turn())
         return _cb
+
+    async def _bot_turn(self):
+        try:
+            await asyncio.sleep(0.9)
+            if self.done or self.turn != "O":
+                return
+            idx = _ttt_best_move(self.board, "O", "X")
+            if idx < 0 or self.board[idx]:
+                return
+            self.board[idx] = "O"
+            btn = self.buttons[idx]
+            btn.label = "⭕"
+            btn.style = discord.ButtonStyle.success
+            btn.disabled = True
+            winner, line = _ttt_winner(self.board)
+            if winner:
+                self.done = True
+                for b in self.buttons:
+                    b.disabled = True
+                if winner == "draw":
+                    emb = self._embed("draw")
+                else:
+                    for i in line:
+                        self.buttons[i].style = discord.ButtonStyle.primary
+                    emb = self._embed("win", winner)
+                if self.message is not None:
+                    try:
+                        await self.message.edit(embed=emb, view=self)
+                    except Exception:
+                        pass
+                if winner == "draw":
+                    await _award_xp(self.player_x, 15, self.channel)
+                    await _award_xp(self.player_o, 15, self.channel)
+                else:
+                    win_member = self.player_x if winner == "X" else self.player_o
+                    lose_member = self.player_o if winner == "X" else self.player_x
+                    await _award_xp(win_member, 30, self.channel)
+                    await _award_xp(lose_member, 10, self.channel)
+            else:
+                self.turn = "X"
+                if self.message is not None:
+                    try:
+                        await self.message.edit(embed=self._embed(), view=self)
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[!] tictactoe bot move failed: {e}", flush=True)
 
     async def on_timeout(self):
         if self.done:
@@ -4975,16 +5076,17 @@ async def tictactoe_cmd(interaction: discord.Interaction, opponent: discord.Memb
     if starter is None:
         await interaction.response.send_message("Member nahi mila.", ephemeral=True)
         return
-    if opponent.bot:
-        await interaction.response.send_message("❌ Bot se nahi khel sakte.", ephemeral=True)
-        return
     if opponent.id == starter.id:
         await interaction.response.send_message("❌ Khud ko challenge nahi kar sakte — kisi aur ko mention karo.", ephemeral=True)
         return
     view = TicTacToeView(guild, interaction.channel, starter, opponent)
     try:
+        if opponent.bot:
+            challenge_txt = f"{starter.mention} ne **{opponent.display_name}** ko Tic-Tac-Toe challenge kiya! ❌ vs ⭕ — Bot khelega 🤖"
+        else:
+            challenge_txt = f"{opponent.mention} — {starter.mention} ne tumhe Tic-Tac-Toe challenge kiya! ❌ vs ⭕"
         await interaction.response.send_message(
-            content=f"{opponent.mention} — {starter.mention} ne tumhe Tic-Tac-Toe challenge kiya! ❌ vs ⭕",
+            content=challenge_txt,
             embed=view._embed(),
             view=view,
             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
