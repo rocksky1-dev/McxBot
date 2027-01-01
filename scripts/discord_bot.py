@@ -62,6 +62,7 @@ from mcx_ai import (  # noqa: E402
     run_chat,
 )
 import discord_upload_emoji_packs as pack  # noqa: E402
+from music_player import MusicPlayer, register_music_commands  # noqa: E402
 
 GUILD_ID = int(os.environ.get("DISCORD_GUILD_ID", "1588073372632350734"))
 TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
@@ -6708,6 +6709,9 @@ def create_bot(privileged: bool):
     client = discord.Client(intents=intents)
     tree = app_commands.CommandTree(client)
 
+    music = MusicPlayer(client, STATE, save_state)
+    music.guild_id = GUILD_ID
+
     emoji_group = EmojiGroup()
     emoji_group.add_command(AddGroup())
     tree.add_command(emoji_group)
@@ -6728,6 +6732,7 @@ def create_bot(privileged: bool):
     tree.add_command(mathrush_cmd)
     tree.add_command(guessmob_cmd)
     tree.add_command(trivia_cmd)
+    register_music_commands(tree, music)
 
     @tree.command(name="xp", description="Show a member's XP, level and rank")
     @app_commands.describe(user="Member whose XP to view (optional)")
@@ -7019,6 +7024,56 @@ def create_bot(privileged: bool):
         print(f"[+] AI: {'ON (' + ai_model_name() + ')' if ai_configured() else 'OFF (NVIDIA_API_KEY missing)'}", flush=True)
         await _restore_state_from_discord(client)
         await _startup_sync(client)
+        try:
+            asyncio.create_task(music.on_ready())
+        except Exception as e:
+            print(f"[!] music startup failed: {e}", flush=True)
+
+    @client.event
+    async def on_wavelink_node_ready(payload):
+        try:
+            await music.handle_node_ready(payload)
+        except Exception as e:
+            print(f"[!] wavelink node ready handler error: {e}", flush=True)
+
+    @client.event
+    async def on_wavelink_node_disconnected(payload):
+        try:
+            node = getattr(payload, "node", None)
+            print(f"[!] Lavalink node disconnected: {getattr(node, 'identifier', node)}", flush=True)
+        except Exception:
+            pass
+
+    @client.event
+    async def on_wavelink_track_start(payload):
+        try:
+            await music.handle_track_start(payload)
+        except Exception as e:
+            print(f"[!] wavelink track start handler error: {e}", flush=True)
+
+    @client.event
+    async def on_wavelink_track_end(payload):
+        try:
+            await music.handle_track_end(payload)
+        except Exception as e:
+            print(f"[!] wavelink track end handler error: {e}", flush=True)
+
+    @client.event
+    async def on_wavelink_track_exception(payload):
+        try:
+            player = getattr(payload, "player", None)
+            guild = getattr(player, "guild", None)
+            if guild is not None:
+                await music.refresh_panel(guild, create_if_missing=False)
+        except Exception:
+            pass
+
+    @client.event
+    async def on_wavelink_inactive_player(player):
+        try:
+            await music.handle_inactive(player)
+        except Exception:
+            pass
 
     async def _startup_sync(client):
         asyncio.create_task(_ai_chat_scanner(client))
@@ -7120,6 +7175,11 @@ def create_bot(privileged: bool):
                         label = "Abusive language towards AI" if mentions_bot else "Abusive language"
                         await _apply_violation(message, f"{label} (`{hit.group(0)}`)")
                         return
+            try:
+                if await music.handle_message(message):
+                    return
+            except Exception as e:
+                print(f"[!] music message handler error: {e}", flush=True)
             if _asks_about_mcx(message, message.guild):
                 await _handle_mcx_identity_question(message)
                 return
