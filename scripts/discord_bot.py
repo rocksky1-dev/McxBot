@@ -4898,46 +4898,78 @@ class TicTacToeView(discord.ui.View):
         self.message = None
         self._bot_task = None
         self.buttons = []
+        self.x_str = _inv_emoji(guild, "ttt_x", "❌")
+        self.o_str = _inv_emoji(guild, "ttt_o", "⭕")
+        self.x_partial = _inv_partial(guild, "ttt_x")
+        self.o_partial = _inv_partial(guild, "ttt_o")
         for i in range(9):
             btn = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.secondary, row=i // 3)
             btn.callback = self._make_cb(i)
             self.buttons.append(btn)
             self.add_item(btn)
 
+    def _apply_btn_mark(self, btn, mark: str):
+        if mark == "X":
+            btn.style = discord.ButtonStyle.danger
+            if self.x_partial is not None:
+                btn.emoji = self.x_partial
+                btn.label = None
+            else:
+                btn.label = "X"
+        else:
+            btn.style = discord.ButtonStyle.success
+            if self.o_partial is not None:
+                btn.emoji = self.o_partial
+                btn.label = None
+            else:
+                btn.label = "O"
+        btn.disabled = True
+
     def _embed(self, result: str = "", winner_mark: str = "") -> discord.Embed:
-        E = lambda n, d: _inv_emoji(self.guild, n, d)
         board = self.board
         rows = []
         for r in range(3):
             cells = []
             for c in range(3):
                 v = board[r * 3 + c]
-                cells.append("❌" if v == "X" else ("⭕" if v == "O" else "▫️"))
-            rows.append("  ".join(cells))
+                if v == "X":
+                    cells.append(self.x_str)
+                elif v == "O":
+                    cells.append(self.o_str)
+                else:
+                    cells.append("▫️")
+            rows.append("> " + "  ".join(cells))
+        E = lambda n, d: _inv_emoji(self.guild, n, d)
+        mark_icon = lambda m: self.x_str if m == "X" else self.o_str
         if self.done and result == "win":
+            winner = self.player_x if winner_mark == "X" else self.player_o
             title = f"{E('al_party', '🎉')} 𝐆𝐀𝐌𝐄 𝐎𝐕𝐄𝐑 — {winner_mark} 𝐖𝐈𝐍𝐒!"
             color = 0xFACC15
             desc = (
-                f"🏆 Winner: **{self.player_x.mention if winner_mark == 'X' else self.player_o.mention}**\n"
-                f"🎁 Reward: **+30 XP**"
+                f"🏆 **Winner:** {winner.mention} {mark_icon(winner_mark)}\n"
+                f"🎁 **Reward:** `+30 XP` (winner) • `+10 XP` (runner-up)"
             )
         elif self.done and result == "draw":
             title = "🤝 𝐃𝐑𝐀𝐖!"
             color = 0x64748B
-            desc = "Koi nahi jeeta — dono ko **+15 XP**."
+            desc = "**Well played!** Nobody wins this round — both players receive `+15 XP`."
         else:
-            title = f"❌ 𝐓𝐈𝐂 𝐓𝐀𝐂 𝐓𝐎𝐄 ⭕"
-            color = 0x8B5CF6
+            title = f"{self.x_str} 𝐓𝐈𝐂 𝐓𝐀𝐂 𝐓𝐎𝐄 {self.o_str}"
+            color = 0x2F7CF6
             current = self.player_x if self.turn == "X" else self.player_o
-            mark = "❌" if self.turn == "X" else "⭕"
+            icon = mark_icon(self.turn)
             if self.turn == "O" and self.bot_o:
-                turn_txt = f"**Turn:** {current.mention} (Bot) — {mark} `thinking...`"
+                turn_txt = f"**Turn:** {current.mention} `(Bot)` {icon} — *thinking...*"
             else:
-                turn_txt = f"**Turn:** {current.mention} — {mark}"
-            desc = f"{turn_txt}\n`X` = {self.player_x.display_name} • `O` = {self.player_o.display_name}"
+                turn_txt = f"**Turn:** {current.mention} {icon}"
+            desc = (
+                f"**Players**\n"
+                f"{self.x_str} {self.player_x.mention}  •  {self.o_str} {self.player_o.mention}\n\n"
+                f"{turn_txt}"
+            )
         emb = discord.Embed(
             title=title,
-            description="\n".join(f"> {r}" for r in rows) + f"\n\n{desc}",
+            description="\n".join(rows) + f"\n\n{desc}",
             color=color,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
         )
@@ -4947,23 +4979,21 @@ class TicTacToeView(discord.ui.View):
     def _make_cb(self, idx: int):
         async def _cb(interaction: discord.Interaction):
             if self.done:
-                await interaction.response.send_message("Ye game khatam ho chuka hai.", ephemeral=True)
+                await interaction.response.send_message("This match has already ended.", ephemeral=True)
                 return
             if interaction.user.id not in (self.player_x.id, self.player_o.id):
-                await interaction.response.send_message("❌ Ye game sirf dono players ke liye hai.", ephemeral=True)
+                await interaction.response.send_message("This match belongs to the two players only.", ephemeral=True)
                 return
             mark = "X" if interaction.user.id == self.player_x.id else "O"
             if mark != self.turn:
-                await interaction.response.send_message(f"⏳ Tumhara turn nahi hai — wait karo.", ephemeral=True)
+                name = "X" if self.turn == "X" else "O"
+                await interaction.response.send_message(f"Not your turn — waiting for **{name}**.", ephemeral=True)
                 return
             if self.board[idx]:
-                await interaction.response.send_message("Ye cell already bhara hua hai.", ephemeral=True)
+                await interaction.response.send_message("That cell is already taken.", ephemeral=True)
                 return
             self.board[idx] = mark
-            btn = self.buttons[idx]
-            btn.label = "❌" if mark == "X" else "⭕"
-            btn.style = discord.ButtonStyle.danger if mark == "X" else discord.ButtonStyle.success
-            btn.disabled = True
+            self._apply_btn_mark(self.buttons[idx], mark)
             winner, line = _ttt_winner(self.board)
             if winner:
                 self.done = True
@@ -5008,10 +5038,7 @@ class TicTacToeView(discord.ui.View):
             if idx < 0 or self.board[idx]:
                 return
             self.board[idx] = "O"
-            btn = self.buttons[idx]
-            btn.label = "⭕"
-            btn.style = discord.ButtonStyle.success
-            btn.disabled = True
+            self._apply_btn_mark(self.buttons[idx], "O")
             winner, line = _ttt_winner(self.board)
             if winner:
                 self.done = True
@@ -5055,8 +5082,8 @@ class TicTacToeView(discord.ui.View):
         if self.message is not None:
             try:
                 emb = discord.Embed(
-                    title="⌛ Game Timed Out",
-                    description="Koi move nahi hua — game cancel ho gaya. Naya match `/tictactoe` se shuru karo.",
+                    title="⌛ 𝐌𝐀𝐓𝐂𝐇 𝐓𝐈𝐌𝐄𝐃 𝐎𝐔𝐓",
+                    description="No move was made in time — this match has been cancelled.\nStart a new one with `/tictactoe`.",
                     color=0x64748B,
                 )
                 emb.set_footer(text=_clean_footer(self.guild, "Tic-Tac-Toe"))
@@ -5065,26 +5092,32 @@ class TicTacToeView(discord.ui.View):
                 pass
 
 
-@app_commands.command(name="tictactoe", description="@user ko Tic-Tac-Toe challenge karo aur XP jeeto!")
-@app_commands.describe(opponent="Jis user ko challenge karna hai")
+@app_commands.command(name="tictactoe", description="Challenge a member to Tic-Tac-Toe and earn XP")
+@app_commands.describe(opponent="Member to challenge (mention the bot to play against AI)")
 async def tictactoe_cmd(interaction: discord.Interaction, opponent: discord.Member):
     guild = interaction.guild
     if guild is None:
-        await interaction.response.send_message("Ye game sirf server me chalega.", ephemeral=True)
+        await interaction.response.send_message("This command can only be used inside a server.", ephemeral=True)
         return
     starter = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
     if starter is None:
-        await interaction.response.send_message("Member nahi mila.", ephemeral=True)
+        await interaction.response.send_message("Could not find your member profile.", ephemeral=True)
         return
     if opponent.id == starter.id:
-        await interaction.response.send_message("❌ Khud ko challenge nahi kar sakte — kisi aur ko mention karo.", ephemeral=True)
+        await interaction.response.send_message("You cannot challenge yourself — mention another member.", ephemeral=True)
         return
     view = TicTacToeView(guild, interaction.channel, starter, opponent)
     try:
         if opponent.bot:
-            challenge_txt = f"{starter.mention} ne **{opponent.display_name}** ko Tic-Tac-Toe challenge kiya! ❌ vs ⭕ — Bot khelega 🤖"
+            challenge_txt = (
+                f"{starter.mention} challenged **{opponent.display_name}** to Tic-Tac-Toe "
+                f"{view.x_str} vs {view.o_str} — AI opponent"
+            )
         else:
-            challenge_txt = f"{opponent.mention} — {starter.mention} ne tumhe Tic-Tac-Toe challenge kiya! ❌ vs ⭕"
+            challenge_txt = (
+                f"{opponent.mention} — {starter.mention} challenged you to Tic-Tac-Toe "
+                f"{view.x_str} vs {view.o_str}"
+            )
         await interaction.response.send_message(
             content=challenge_txt,
             embed=view._embed(),
@@ -5094,7 +5127,6 @@ async def tictactoe_cmd(interaction: discord.Interaction, opponent: discord.Memb
         view.message = await interaction.original_response()
     except Exception as e:
         print(f"[!] tictactoe failed: {e}", flush=True)
-
 
 
 def create_bot(privileged: bool):
