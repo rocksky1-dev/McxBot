@@ -5115,6 +5115,101 @@ async def tictactoe_cmd(interaction: discord.Interaction, opponent: discord.Memb
         print(f"[!] tictactoe failed: {e}", flush=True)
 
 
+_SMALLCAPS_MAP = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g",
+    "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n",
+    "ᴏ": "o", "ᴘ": "p", "ǫ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u",
+    "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z", "０": "0", "１": "1", "２": "2",
+    "３": "3", "４": "4", "５": "5", "６": "6", "７": "7", "８": "8", "９": "9",
+})
+
+
+def _norm_name(text: str) -> str:
+    return (text or "").translate(_SMALLCAPS_MAP).lower()
+
+
+def _public_chat_channels(guild) -> list:
+    """All public chat channels (community / content / minecraft) where slowmode applies."""
+    if guild is None:
+        return []
+    excluded_cats = ("staff", "ticket", "information", "info", "private", "log", "boost", "application")
+    out = []
+    for ch in getattr(guild, "text_channels", []):
+        cat = _norm_name(getattr(getattr(ch, "category", None), "name", "") or "")
+        if any(x in cat for x in excluded_cats):
+            continue
+        lname = _norm_name(ch.name or "")
+        if any(x in lname for x in ("mod-log", "modlog", "bot-state", "staff", "ticket", "boost", "welcome", "rules", "announcement", "new-video", "social", "member")):
+            continue
+        out.append(ch)
+    return out
+
+
+class SlowmodeGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(name="slowmode", description="Slowmode on/off for every public chat channel")
+
+    def _allowed(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild is None:
+            return False
+        member = _staff_member(interaction)
+        return _can_manage_mod(member, "manage_channels") or _is_staff(member)
+
+    @app_commands.command(name="on", description="Enable slowmode on all public chat channels")
+    @app_commands.describe(seconds="Slowmode duration in seconds (1-21600)")
+    async def on(self, interaction: discord.Interaction, seconds: int):
+        if not self._allowed(interaction):
+            await interaction.response.send_message("❌ Only staff can change slowmode.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        seconds = max(1, min(21600, int(seconds)))
+        guild = interaction.guild
+        channels = _public_chat_channels(guild)
+        done, failed = [], []
+        for ch in channels:
+            try:
+                await ch.edit(slowmode_delay=seconds, reason=f"Slowmode by {interaction.user}")
+                done.append(ch.name)
+            except Exception as e:
+                failed.append(f"{ch.name}: {e}")
+        emb = discord.Embed(
+            title="⏱️ 𝐒𝐋𝐎𝐖𝐌𝐎𝐃𝐄 𝐎𝐍",
+            description=f"Applied **{_fmt_duration(seconds)}** slowmode to **{len(done)}** public channel(s)."
+                        + (f"\nFailed: **{len(failed)}**" if failed else ""),
+            color=0x22C55E,
+        )
+        if done:
+            emb.add_field(name="Channels", value=", ".join(f"`{n}`" for n in done[:20])[:1000], inline=False)
+        emb.set_footer(text=_clean_footer(guild, "Slowmode"))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="off", description="Disable slowmode on all public chat channels")
+    async def off(self, interaction: discord.Interaction):
+        if not self._allowed(interaction):
+            await interaction.response.send_message("❌ Only staff can change slowmode.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        channels = _public_chat_channels(guild)
+        done, failed = [], []
+        for ch in channels:
+            try:
+                await ch.edit(slowmode_delay=0, reason=f"Slowmode off by {interaction.user}")
+                done.append(ch.name)
+            except Exception as e:
+                failed.append(f"{ch.name}: {e}")
+        emb = discord.Embed(
+            title="✅ 𝐒𝐋𝐎𝐖𝐌𝐎𝐃𝐄 𝐎𝐅𝐅",
+            description=f"Disabled slowmode on **{len(done)}** public channel(s)."
+                        + (f"\nFailed: **{len(failed)}**" if failed else ""),
+            color=0x2F7CF6,
+        )
+        if done:
+            emb.add_field(name="Channels", value=", ".join(f"`{n}`" for n in done[:20])[:1000], inline=False)
+        emb.set_footer(text=_clean_footer(guild, "Slowmode"))
+        await interaction.followup.send(embed=emb, ephemeral=True)
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -5140,6 +5235,7 @@ def create_bot(privileged: bool):
     tree.add_command(truefalse_cmd)
     tree.add_command(reactionrace_cmd)
     tree.add_command(tictactoe_cmd)
+    tree.add_command(SlowmodeGroup())
 
     @tree.command(name="rank", description="Apna ya kisi user ka XP rank card dekho")
     @app_commands.describe(user="Kis user ka rank dekhna hai (optional)")
