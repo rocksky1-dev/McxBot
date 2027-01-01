@@ -43,6 +43,7 @@ from discord_server_setup import DiscordAPI  # noqa: E402
 from mcx_ai import (  # noqa: E402
     AIError,
     MCX_HANDLE,
+    PUBLIC_TOOL_NAMES,
     OWNER_ID as AI_OWNER_ID,
     ROCK_HANDLE,
     TOP_OWNER_HANDLES,
@@ -964,25 +965,19 @@ async def _run_ai_for(client, guild, channel, actor, prompt: str, *, history_key
     if not ai_configured():
         raise AIError("NVIDIA_API_KEY is not configured")
     agent_mode = _is_ai_staff(actor)
-    if agent_mode:
-        result = await run_agent(
-            guild, channel, actor, prompt,
-            client=client, state=STATE, save_state=lambda: save_state(STATE),
-            history=list(_AI_MEMORY[history_key]) if history_key else None,
-            attachments=attachments,
-        )
-        reply = result.get("reply") or "Done."
-        actions = result.get("actions") or []
-        if history_key:
-            hist = _AI_MEMORY[history_key]
-            hist.append({"role": "user", "content": prompt[:1500]})
-            hist.append({"role": "assistant", "content": reply[:1500]})
-        return reply, actions, True
     hist = _AI_MEMORY[history_key] if history_key else deque(maxlen=8)
-    reply = await run_chat(guild, actor, prompt, history=list(hist), attachments=attachments, state=STATE)
+    result = await run_agent(
+        guild, channel, actor, prompt,
+        client=client, state=STATE, save_state=lambda: save_state(STATE),
+        history=list(hist),
+        attachments=attachments,
+        allowed_tools=None if agent_mode else PUBLIC_TOOL_NAMES,
+    )
+    reply = result.get("reply") or "Done."
+    actions = result.get("actions") or []
     hist.append({"role": "user", "content": prompt[:1500]})
     hist.append({"role": "assistant", "content": reply[:1500]})
-    return reply, [], False
+    return reply, actions, agent_mode
 
 
 def _is_reply_to_bot(message: discord.Message, client) -> bool:
@@ -6585,6 +6580,123 @@ async def games_cmd(interaction: discord.Interaction):
     except Exception as e:
         print(f"[!] games hub failed: {e}", flush=True)
 
+
+
+async def ai_start_game(guild, channel, actor, game: str, opponent=None) -> dict:
+    """Start a mini-game programmatically (used by the AI Agent start_game tool)."""
+    if guild is None or channel is None:
+        raise ValueError("A server text channel is required to start a game")
+    raw = re.sub(r"[^a-z0-9]", "", str(game or "").lower())
+    aliases = {
+        "mcguess": "mcguess", "guess": "mcguess", "minecraftguess": "mcguess", "mcguessgame": "mcguess",
+        "truefalse": "truefalse", "trueorfalse": "truefalse", "tf": "truefalse", "truefalsegame": "truefalse",
+        "reactionrace": "reactionrace", "reaction": "reactionrace", "react": "reactionrace",
+        "tictactoe": "tictactoe", "ttt": "tictactoe",
+        "unscramble": "unscramble", "scramble": "unscramble", "wordscramble": "unscramble",
+        "mathrush": "mathrush", "math": "mathrush", "mathgame": "mathrush",
+        "guessmob": "guessmob", "guessthemob": "guessmob", "emojiriddle": "guessmob",
+        "trivia": "trivia", "quiz": "trivia", "triviagame": "trivia",
+        "games": "games", "gameshub": "games", "hub": "games", "listgames": "games",
+    }
+    key = aliases.get(raw)
+    if not key:
+        raise ValueError("Unknown game. Use: mcguess, unscramble, mathrush, guessmob, trivia, truefalse, reactionrace, tictactoe, games")
+    host = actor if isinstance(actor, discord.Member) else guild.get_member(getattr(actor, "id", 0) or 0)
+    if host is None:
+        host = actor
+    allowed = discord.AllowedMentions(everyone=False, roles=False, users=True)
+
+    if key == "games":
+        view = GamesHubView(guild)
+        msg = await channel.send(embed=_games_hub_embed(guild), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "Games Hub", "message_id": str(msg.id)}
+
+    if key == "mcguess":
+        answer, hint_desc, category, hint_emoji, wrong = await _ai_mcguess_question()
+        options = [answer] + list(wrong)
+        random.shuffle(options)
+        view = MCGuessView(guild, answer, options, hint_emoji, hint_desc, category, time.time(), channel)
+        msg = await channel.send(embed=view._question_embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "MC Guess", "message_id": str(msg.id)}
+
+    if key == "truefalse":
+        user = host if isinstance(host, discord.Member) else guild.get_member(getattr(host, "id", 0) or 0)
+        if user is None:
+            raise ValueError("Could not find your member profile for True or False")
+        questions = random.sample(MC_TRUE_FALSE, k=min(5, len(MC_TRUE_FALSE)))
+        view = MCTrueFalseView(guild, channel, user, questions)
+        msg = await channel.send(embed=view._question_embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "True or False", "message_id": str(msg.id)}
+
+    if key == "reactionrace":
+        view = ReactionRaceView(guild, channel, host)
+        msg = await channel.send(embed=view._base_embed("wait"), view=view, allowed_mentions=allowed)
+        view.message = msg
+        view.start_task = asyncio.create_task(view.begin())
+        return {"game": "Reaction Race", "message_id": str(msg.id)}
+
+    if key == "tictactoe":
+        player_x = host if isinstance(host, discord.Member) else guild.get_member(getattr(host, "id", 0) or 0)
+        if player_x is None:
+            raise ValueError("Could not find your member profile for Tic-Tac-Toe")
+        player_o = opponent or guild.me
+        if player_o is None:
+            raise ValueError("Opponent not found")
+        view = TicTacToeView(guild, channel, player_x, player_o)
+        if getattr(player_o, "bot", False):
+            challenge_txt = (
+                f"{player_x.mention} challenged **{player_o.display_name}** to Tic-Tac-Toe "
+                f"{view.x_str} vs {view.o_str} — AI opponent"
+            )
+            label = "Tic-Tac-Toe vs AI"
+        else:
+            challenge_txt = (
+                f"{player_o.mention} — {player_x.mention} challenged you to Tic-Tac-Toe "
+                f"{view.x_str} vs {view.o_str}"
+            )
+            label = f"Tic-Tac-Toe vs {player_o.display_name}"
+        msg = await channel.send(content=challenge_txt, embed=view._embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": label, "message_id": str(msg.id)}
+
+    if key == "unscramble":
+        answer, hint, category = await _ai_unscramble_data()
+        view = UnscrambleView(guild, channel, answer, _shuffle_word(answer), hint, category, time.time())
+        msg = await channel.send(embed=view._embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "Unscramble", "message_id": str(msg.id)}
+
+    if key == "mathrush":
+        q, ans, wrong = await _ai_math_data()
+        options = [ans] + list(wrong)
+        random.shuffle(options)
+        view = MathRushView(guild, channel, q, ans, options, time.time())
+        msg = await channel.send(embed=view._embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "Math Rush", "message_id": str(msg.id)}
+
+    if key == "guessmob":
+        emojis, answer, hint, category, wrong = await _ai_guessmob_data()
+        options = [answer] + list(wrong)
+        random.shuffle(options)
+        view = GuessMobView(guild, channel, emojis, answer, hint, category, options, time.time())
+        msg = await channel.send(embed=view._embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "Guess the Mob", "message_id": str(msg.id)}
+
+    if key == "trivia":
+        questions = await _ai_trivia_questions(5)
+        if not questions:
+            raise RuntimeError("No trivia questions generated")
+        view = TriviaView(guild, channel, questions)
+        msg = await channel.send(embed=view._question_embed(), view=view, allowed_mentions=allowed)
+        view.message = msg
+        return {"game": "Trivia", "message_id": str(msg.id)}
+
+    raise ValueError("Unknown game")
 
 def create_bot(privileged: bool):
     global LIMITED
