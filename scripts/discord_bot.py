@@ -117,10 +117,16 @@ def load_state() -> dict:
     return data
 
 
+_STATE_DIRTY = False
+
+
 def save_state(state: dict) -> None:
+    global _STATE_DIRTY
     try:
+        state["_saved_at"] = time.time()
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+        _STATE_DIRTY = True
     except Exception as e:
         print(f"[!] state save failed: {e}", flush=True)
 
@@ -1701,15 +1707,21 @@ def _inv_partial(guild, name: str):
 
 def _inv_user_stats(uid) -> dict:
     d = _inv_root()["users"].get(str(uid)) or {}
+    total = int(d.get("total", 0))
+    fake = int(d.get("fake", 0))
+    left = int(d.get("left", 0))
+    real = int(d.get("real", 0))
+    # Past joins reconstructed from Discord invite uses count as real unless left/fake known.
+    real = max(real, total - left - fake, 0)
     return {
-        "total": int(d.get("total", 0)),
-        "real": int(d.get("real", 0)),
-        "fake": int(d.get("fake", 0)),
-        "left": int(d.get("left", 0)),
+        "total": total,
+        "real": real,
+        "fake": fake,
+        "left": left,
     }
 
 
-async def _invite_snapshot(guild):
+async def _invite_snapshot(guild, *, reconcile: bool = False):
     try:
         invites = await guild.invites()
     except Exception as e:
@@ -1718,27 +1730,41 @@ async def _invite_snapshot(guild):
     root = _inv_root()
     cache = root["invite_cache"]
     current = set()
+    uses_by_inviter: dict[str, int] = {}
     for inv in invites:
         current.add(inv.code)
+        inviter_id = str(inv.inviter.id) if inv.inviter else (cache.get(inv.code) or {}).get("inviter", "")
+        uses = int(inv.uses or 0)
         cache[inv.code] = {
-            "uses": inv.uses,
-            "inviter": str(inv.inviter.id) if inv.inviter else "",
+            "uses": uses,
+            "inviter": inviter_id,
+            "code": inv.code,
+            "max_age": getattr(inv, "max_age", 0),
+            "created_at": inv.created_at.isoformat() if getattr(inv, "created_at", None) else None,
         }
+        if inviter_id:
+            uses_by_inviter[inviter_id] = uses_by_inviter.get(inviter_id, 0) + uses
     for code in list(cache):
         if code not in current:
             cache.pop(code, None)
-    # Reconcile members who left while bot was offline
-    try:
-        if not LIMITED:
-            present = {str(m.id) for m in guild.members}
-            for mid, uid in list(root["member_inviter"].items()):
-                if mid not in present:
-                    root["member_inviter"].pop(mid, None)
-                    st = root["users"].setdefault(uid, {"total": 0, "real": 0, "left": 0, "fake": 0})
-                    st["real"] = max(0, int(st.get("real", 0)) - 1)
-                    st["left"] = int(st.get("left", 0)) + 1
-    except Exception:
-        pass
+    # Full past counts: Discord's invite uses tell total joins ever through active links.
+    for inviter_id, uses in uses_by_inviter.items():
+        st = root["users"].setdefault(inviter_id, {"total": 0, "real": 0, "left": 0, "fake": 0})
+        st["total"] = max(int(st.get("total", 0)), uses)
+        st["real"] = max(int(st.get("real", 0)), int(st["total"]) - int(st.get("left", 0)) - int(st.get("fake", 0)))
+    # Reconcile members who left while bot was offline (only on startup explicitly).
+    if reconcile:
+        try:
+            if not LIMITED:
+                present = {str(m.id) for m in guild.members}
+                for mid, uid in list(root["member_inviter"].items()):
+                    if mid not in present:
+                        root["member_inviter"].pop(mid, None)
+                        st = root["users"].setdefault(str(uid), {"total": 0, "real": 0, "left": 0, "fake": 0})
+                        st["real"] = max(0, int(st.get("real", 0)) - 1)
+                        st["left"] = int(st.get("left", 0)) + 1
+        except Exception:
+            pass
     save_state(STATE)
 
 
@@ -1775,10 +1801,19 @@ async def _track_invite_join(member):
         if inviter and not inviter.bot and inviter.id != member.id:
             uid = str(inviter.id)
             st = root["users"].setdefault(uid, {"total": 0, "real": 0, "left": 0, "fake": 0})
-            st["total"] = int(st.get("total", 0)) + 1
-            st["real"] = int(st.get("real", 0)) + 1
-            if delta > 1:
-                st["fake"] = int(st.get("fake", 0)) + (delta - 1)
+            # Track each actual join once; multiple delta is still real joins, not fake.
+            joins = max(1, delta)
+            st["total"] = int(st.get("total", 0)) + joins
+            age_days = None
+            try:
+                if getattr(member, "created_at", None):
+                    age_days = (datetime.datetime.now(datetime.timezone.utc) - member.created_at).total_seconds() / 86400
+            except Exception:
+                age_days = None
+            if age_days is not None and age_days < 7:
+                st["fake"] = int(st.get("fake", 0)) + joins
+            else:
+                st["real"] = int(st.get("real", 0)) + joins
             root["member_inviter"][str(member.id)] = uid
             print(f"[+] Invite tracked: {member} joined via {inviter} ({inv.code}, delta={delta})", flush=True)
     save_state(STATE)
@@ -1819,19 +1854,19 @@ async def _invite_user_embed(guild, user: discord.Member, live_invites=None) -> 
     if len(active_members) > 12:
         member_lines.append(f"• … +{len(active_members) - 12} more")
 
-    invites = live_invites
-    if invites is None:
-        try:
-            invites = await guild.invites()
-        except Exception:
-            invites = []
     active_codes = []
-    for inv in (invites or []):
-        try:
-            if inv.inviter and inv.inviter.id == user.id:
-                active_codes.append(f"`discord.gg/{inv.code}` — `{inv.uses}` use(s)")
-        except Exception:
-            continue
+    if live_invites is not None:
+        for inv in live_invites:
+            try:
+                if inv.inviter and inv.inviter.id == user.id:
+                    active_codes.append(f"`discord.gg/{inv.code}` — `{inv.uses}` use(s)")
+            except Exception:
+                continue
+    else:
+        uid_s = str(user.id)
+        for code, info in (root.get("invite_cache") or {}).items():
+            if str(info.get("inviter") or "") == uid_s:
+                active_codes.append(f"`discord.gg/{code}` — `{int(info.get('uses', 0))}` use(s)")
 
     active_value = ""
     if active_codes:
@@ -1861,10 +1896,11 @@ def _invite_leaderboard_data(guild):
     rows = []
     for uid, st in root["users"].items():
         member = guild.get_member(int(uid)) if str(uid).isdigit() else None
-        total = int(st.get("total", 0))
-        real = int(st.get("real", 0))
-        fake = int(st.get("fake", 0))
-        left = int(st.get("left", 0))
+        stats = _inv_user_stats(uid)
+        total = stats["total"]
+        real = stats["real"]
+        fake = stats["fake"]
+        left = stats["left"]
         if total + real + fake + left <= 0 and member is None:
             continue
         rows.append({"user": member, "uid": str(uid), "total": total, "real": real, "fake": fake, "left": left})
@@ -1987,6 +2023,18 @@ class InviteGroup(app_commands.Group):
         pages = _invite_leaderboard_pages(interaction.guild)
         view = InviteLeaderboardView(pages, interaction.guild) if len(pages) > 1 else None
         await interaction.followup.send(embed=pages[0], view=view)
+
+    @app_commands.command(name="refresh", description="Invite cache turant refresh karo (staff only)")
+    async def refresh_cmd(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if guild is None or not _can_manage_mod(_staff_member(interaction), "manage_guild"):
+            await interaction.response.send_message("❌ Sirf staff invite cache refresh kar sakta hai.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _invite_snapshot(guild)
+        emb = discord.Embed(description="✅ Invite cache refresh ho gaya — past + realtime counts updated.", color=0x22C55E)
+        emb.set_footer(text="McxBot AI • Powered By RockSky1")
+        await interaction.followup.send(embed=emb, ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
@@ -3963,6 +4011,111 @@ async def _handle_invite_promo(message: discord.Message) -> bool:
     return True
 
 
+
+# ---------------------------------------------------------------------------
+# State persistence backup to a private Discord channel (survives Render redeploy)
+# ---------------------------------------------------------------------------
+_STATE_BACKUP_CHANNEL_NAME = "🤖┃ʙᴏᴛ-ꜱᴛᴀᴛᴇ"
+
+
+async def _state_backup_channel(guild, create: bool = False):
+    for ch in guild.text_channels:
+        c = ai_compact(ch.name)
+        if "botstate" in c or "statebackup" in c:
+            return ch
+    if not create:
+        return None
+    try:
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True),
+        }
+        owner = guild.owner
+        if owner is not None:
+            overwrites[owner] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        cat = None
+        for c in guild.categories:
+            cn = ai_compact(c.name)
+            if any(h in cn for h in ("staff", "admin", "private", "log")):
+                cat = c
+                break
+        ch = await guild.create_text_channel(
+            _STATE_BACKUP_CHANNEL_NAME,
+            category=cat,
+            overwrites=overwrites,
+            topic="McxBot internal state backup — please do not delete",
+            reason="McxBot state persistence",
+        )
+        await ch.edit(topic=f"McxBot internal state backup — channel_id={ch.id}")
+        return ch
+    except Exception as e:
+        print(f"[!] state backup channel create failed: {e}", flush=True)
+        return None
+
+
+async def _restore_state_from_discord(client):
+    try:
+        guild = client.get_guild(GUILD_ID)
+        if guild is None:
+            return
+        ch = await _state_backup_channel(guild, create=False)
+        if ch is None:
+            return
+        msgs = [m async for m in ch.history(limit=8)]
+        for m in msgs:
+            for att in m.attachments:
+                if not att.filename.startswith("mcxbot-state-"):
+                    continue
+                try:
+                    raw = await att.read()
+                    loaded = json.loads(raw.decode("utf-8"))
+                    if not isinstance(loaded, dict):
+                        continue
+                    local_ts = float(STATE.get("_saved_at") or 0)
+                    remote_ts = float(loaded.get("_saved_at") or 0)
+                    if remote_ts >= local_ts:
+                        STATE.clear()
+                        STATE.update(loaded)
+                        STATE.setdefault("enabled", True)
+                        STATE.setdefault("violations", {})
+                        print(f"[+] State restored from Discord backup (keys={len(STATE)})", flush=True)
+                    return
+                except Exception as e:
+                    print(f"[!] state restore parse failed: {e}", flush=True)
+    except Exception as e:
+        print(f"[!] state restore failed: {e}", flush=True)
+
+
+async def _state_backup_loop(client):
+    global _STATE_DIRTY
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(45)
+        if not _STATE_DIRTY:
+            continue
+        try:
+            guild = client.get_guild(GUILD_ID)
+            if guild is None:
+                continue
+            ch = await _state_backup_channel(guild, create=True)
+            if ch is None:
+                continue
+            _STATE_DIRTY = False
+            raw = json.dumps(STATE, ensure_ascii=False).encode("utf-8")
+            file = discord.File(io.BytesIO(raw), filename=f"mcxbot-state-{int(time.time())}.json")
+            await ch.send(file=file)
+            # keep only last 3 backup messages
+            try:
+                old = [m async for m in ch.history(limit=6)]
+                for m in old[3:]:
+                    await m.delete()
+            except Exception:
+                pass
+            print("[+] State backup saved to Discord", flush=True)
+        except Exception as e:
+            print(f"[!] state backup failed: {e}", flush=True)
+
+
 def create_bot(privileged: bool):
     global LIMITED
     LIMITED = not privileged
@@ -4189,20 +4342,33 @@ def create_bot(privileged: bool):
         except Exception:
             pass
         print(f"[+] AI: {'ON (' + ai_model_name() + ')' if ai_configured() else 'OFF (NVIDIA_API_KEY missing)'}", flush=True)
+        await _restore_state_from_discord(client)
         await _startup_sync(client)
 
     async def _startup_sync(client):
         asyncio.create_task(_ai_chat_scanner(client))
         asyncio.create_task(_yt_video_notifier(client))
         asyncio.create_task(_giveaway_loop(client))
+        asyncio.create_task(_state_backup_loop(client))
         async def _inv_init():
             await client.wait_until_ready()
             await asyncio.sleep(4)
             g = client.get_guild(GUILD_ID)
             if g:
-                await _invite_snapshot(g)
+                await _invite_snapshot(g, reconcile=True)
                 print("[+] Invite tracker: cache synced", flush=True)
         asyncio.create_task(_inv_init())
+        async def _inv_refresh_loop():
+            await client.wait_until_ready()
+            while not client.is_closed():
+                await asyncio.sleep(60)
+                try:
+                    g = client.get_guild(GUILD_ID)
+                    if g:
+                        await _invite_snapshot(g)
+                except Exception as e:
+                    print(f"[!] invite refresh error: {e}", flush=True)
+        asyncio.create_task(_inv_refresh_loop())
         if LIMITED:
             print("[!] LIMITED MODE: privileged intents OFF -> using REST message polling AutoMod.", flush=True)
             print("    (Auto role sync on join still needs Server Members intent in Developer Portal.)", flush=True)
